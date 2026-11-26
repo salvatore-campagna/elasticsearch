@@ -212,5 +212,6 @@ tasks.register("inspectColumnar", JavaExec) {
   maxHeapSize = '4g'
   systemProperties run.systemProperties
   dependsOn run.dependsOn
+  nativeLibraryPath.configure(it, configurations.runtimeClasspath)
   mainClass = 'org.elasticsearch.benchmark.index.codec.columnar.ColumnarIndexInspector'
 }
