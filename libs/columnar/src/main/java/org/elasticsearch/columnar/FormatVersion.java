@@ -80,8 +80,15 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(4);
 
+    /**
+     * A dictionary column may store its compressed ordinals through the byte aligned terminal, whose id a reader of an earlier format
+     * version does not know. Nothing else in the layout differs, so a column written without
+     * it reads the same in every version. A writer of an earlier version keeps the packed terminal.
+     */
+    public static final FormatVersion VERSION_BYTE_ALIGNED_ORDINALS = new FormatVersion(5);
+
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_MEMBERSHIP_FILTER;
+    public static final FormatVersion CURRENT = VERSION_BYTE_ALIGNED_ORDINALS;
 
     public FormatVersion {
         if (version < 0) {

@@ -13,10 +13,12 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 
-/** Little-endian {@code long} access over byte arrays, used by {@link DocValuesForUtil}. */
+/** Little-endian {@code long}, {@code int} and {@code short} access over byte arrays. */
 final class ByteUtils {
 
     private static final VarHandle LITTLE_ENDIAN_LONG = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle LITTLE_ENDIAN_INT = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle LITTLE_ENDIAN_SHORT = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
 
     private ByteUtils() {}
 
@@ -26,5 +28,21 @@ final class ByteUtils {
 
     static long readLongLE(byte[] array, int offset) {
         return (long) LITTLE_ENDIAN_LONG.get(array, offset);
+    }
+
+    static void writeIntLE(int value, byte[] array, int offset) {
+        LITTLE_ENDIAN_INT.set(array, offset, value);
+    }
+
+    static int readIntLE(byte[] array, int offset) {
+        return (int) LITTLE_ENDIAN_INT.get(array, offset);
+    }
+
+    static void writeShortLE(short value, byte[] array, int offset) {
+        LITTLE_ENDIAN_SHORT.set(array, offset, value);
+    }
+
+    static short readShortLE(byte[] array, int offset) {
+        return (short) LITTLE_ENDIAN_SHORT.get(array, offset);
     }
 }

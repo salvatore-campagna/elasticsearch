@@ -48,9 +48,10 @@ public final class NumericPipeline {
      * Pipeline for a dictionary column's ordinals stored compressed. Offset narrows the values and nothing
      * else runs: the stages that look for runs and outliers answer into the block's metadata, which the
      * block codec does not compress, so running them would take the repetition out of the bytes it does.
+     * The block is written through {@code terminal}.
      */
-    public static NumericPipeline compressedOrdinalPipeline(int blockSize) {
-        return new NumericPipeline(new BlockTransform[] { OffsetTransform.INSTANCE }, new ForTerminal(blockSize), blockSize);
+    public static NumericPipeline compressedOrdinalPipeline(int blockSize, OrdinalTerminal terminal) {
+        return new NumericPipeline(new BlockTransform[] { OffsetTransform.INSTANCE }, terminal.newTerminal(blockSize), blockSize);
     }
 
     /**
@@ -176,6 +177,7 @@ public final class NumericPipeline {
         private static BlockTerminal terminal(byte id, int blockSize) {
             return switch (id) {
                 case ForTerminal.ID -> new ForTerminal(blockSize);
+                case ByteAlignedTerminal.ID -> new ByteAlignedTerminal(blockSize);
                 default -> throw new IllegalArgumentException("unknown block terminal id [" + id + "]");
             };
         }

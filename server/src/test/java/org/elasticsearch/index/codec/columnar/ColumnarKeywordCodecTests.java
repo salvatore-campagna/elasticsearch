@@ -472,7 +472,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         for (IndexVersion created : List.of(
             IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
             IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX,
-            IndexVersions.COLUMNAR_VALUES_LENGTH
+            IndexVersions.COLUMNAR_VALUES_LENGTH,
+            IndexVersions.COLUMNAR_BYTE_ALIGNED_ORDINALS
         )) {
             final String index = INDEX + "-created-" + created.id();
             final Settings.Builder settings = Settings.builder()
@@ -504,14 +505,18 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             formatVersions.put(created, columnarFormatVersion(index));
         }
         final String both = INDEX + "-created-*";
-        assertHitCount(client().prepareSearch(both).setSize(0), 3L * values.size());
+        assertHitCount(client().prepareSearch(both).setSize(0).setTrackTotalHits(true), 4L * values.size());
         assertHitCount(
             client().prepareSearch(both).setQuery(QueryBuilders.termQuery("kw", values.get(Integer.toString(between(0, 2999))))),
-            3
+            4
         );
         assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
         assertEquals(FormatVersion.VERSION_SKIP_INDEX_PLAIN.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
         assertEquals(FormatVersion.VERSION_VALUES_LENGTH.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_VALUES_LENGTH));
+        assertEquals(
+            FormatVersion.VERSION_BYTE_ALIGNED_ORDINALS.version(),
+            (int) formatVersions.get(IndexVersions.COLUMNAR_BYTE_ALIGNED_ORDINALS)
+        );
         assertThat(
             "only the newer index writes the bounds of its primary sort: " + bytes,
             bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),
@@ -693,12 +698,16 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
     }
 
     private long skipIndexBytes(String index) throws IOException {
+        return fileBytes(index, ".cns");
+    }
+
+    private long fileBytes(String index, String extension) throws IOException {
         final IndexShard shard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index)).getShard(0);
         long bytes = 0;
         try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
             for (LeafReaderContext leaf : searcher.getLeafContexts()) {
                 for (String file : Lucene.segmentReader(leaf.reader()).getSegmentInfo().files()) {
-                    if (file.endsWith(".cns")) {
+                    if (file.endsWith(extension)) {
                         bytes += shard.store().directory().fileLength(file);
                     }
                 }

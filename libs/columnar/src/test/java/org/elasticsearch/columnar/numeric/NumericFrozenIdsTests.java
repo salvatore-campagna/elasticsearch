@@ -32,6 +32,7 @@ public class NumericFrozenIdsTests extends ESTestCase {
 
     public void testTerminalIdIsStable() {
         assertEquals((byte) 0x40, ForTerminal.ID);
+        assertEquals((byte) 0x41, ByteAlignedTerminal.ID);
     }
 
     public void testRegisteredIdsRebuild() {

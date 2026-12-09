@@ -156,7 +156,7 @@ public class NumericBlockEncoderTests extends ESTestCase {
 
     public void testCompressedOrdinalPipelineIds() {
         int blockSize = randomValidBlockSize();
-        NumericPipeline pipeline = NumericPipeline.compressedOrdinalPipeline(blockSize);
+        NumericPipeline pipeline = NumericPipeline.compressedOrdinalPipeline(blockSize, OrdinalTerminal.FOR);
         assertEquals(ForTerminal.ID, pipeline.terminalId());
         assertArrayEquals(new byte[] { OffsetTransform.ID }, pipeline.transformIds());
     }

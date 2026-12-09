@@ -25,6 +25,7 @@ import org.elasticsearch.columnar.numeric.NumericBlockEncoder;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnWriter;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.numeric.OrdinalTerminal;
 import org.elasticsearch.columnar.numeric.SkipIndexCodec;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.columnar.substrate.BlockWindows;
@@ -66,6 +67,20 @@ public final class StringColumnWriter {
 
     /** How much of what packing them costs compressing them has to save before the larger block is worth it. */
     private static final double ORDINAL_TRIAL_GAIN = 0.5;
+
+    /**
+     * How much of what the packed terminal costs once compressed the column's own terminal has to save, in a
+     * column that is compressed either way, before it replaces the packed one. Provisional: it was read off a
+     * set of deterministic examples and has no measurements on real columns behind it.
+     */
+    private static final double ORDINAL_TERMINAL_GAIN = 0.8;
+
+    /**
+     * How much of what packing them costs the column's own terminal has to leave, once compressed, in a column
+     * that the packed terminal would leave packed. Switching it to the larger block costs every point read, so
+     * only a large saving is worth it. Provisional, like {@link #ORDINAL_TERMINAL_GAIN}.
+     */
+    private static final double ORDINAL_SWITCH_GAIN = 0.15;
 
     /** Terms to a block in the dictionary, so the stream records an offset for every term. */
     private static final int TERMS_PER_BLOCK = 1;
@@ -184,6 +199,7 @@ public final class StringColumnWriter {
                         vocabulary.columnBytes(),
                         chunkCodec,
                         sizes,
+                        options.ordinalTerminal(),
                         directory,
                         context,
                         outputs,
@@ -442,6 +458,7 @@ public final class StringColumnWriter {
         long valueBytes,
         ChunkCodec chunkCodec,
         StringColumnOptions.Sizes sizes,
+        OrdinalTerminal ordinalTerminal,
         Directory directory,
         IOContext context,
         ColumnOutputs outputs,
@@ -519,6 +536,7 @@ public final class StringColumnWriter {
             final OrdinalStream ordinalStream = new OrdinalStream(
                 numValues,
                 sizes,
+                ordinalTerminal,
                 skipIndex == null ? null : SkipIndexCodec.forId(SkipIndexCodec.MULTI_LEVEL_ID),
                 outputs
             );
@@ -695,6 +713,7 @@ public final class StringColumnWriter {
     private static final class OrdinalStream {
 
         private final StringColumnOptions.Sizes sizes;
+        private final OrdinalTerminal ordinalTerminal;
         private final SkipIndexCodec skipCodec;
         private final ColumnOutputs outputs;
 
@@ -707,14 +726,21 @@ public final class StringColumnWriter {
 
         private NumericColumnWriter.Stream stream;
 
-        OrdinalStream(long numValues, StringColumnOptions.Sizes sizes, SkipIndexCodec skipCodec, ColumnOutputs outputs) {
+        OrdinalStream(
+            long numValues,
+            StringColumnOptions.Sizes sizes,
+            OrdinalTerminal ordinalTerminal,
+            SkipIndexCodec skipCodec,
+            ColumnOutputs outputs
+        ) {
             this.sizes = sizes;
+            this.ordinalTerminal = ordinalTerminal;
             this.skipCodec = skipCodec;
             this.outputs = outputs;
             final int trialValues = ORDINAL_TRIAL_BLOCKS * sizes.compressedOrdinalBlockSize();
             if (numValues < trialValues) {
                 // Too few to hold repetition worth reaching, and too few to fill the larger block.
-                open(false);
+                open(OrdinalLayout.PACKED);
             } else {
                 sample = new long[trialValues];
                 sampleDocs = new int[Math.min(trialValues, 1024)];
@@ -745,7 +771,7 @@ public final class StringColumnWriter {
             }
             sample[sampled++] = ordinal;
             if (sampled == sample.length) {
-                open(compressionPaysForOrdinals(sample, sizes));
+                open(chooseOrdinalLayout(sample, sizes, ordinalTerminal));
                 replay();
             }
         }
@@ -763,11 +789,12 @@ public final class StringColumnWriter {
             return stream.finish(writeSkipper, skipIndex);
         }
 
-        private void open(boolean compressOrdinals) {
+        private void open(OrdinalLayout layout) {
+            final boolean compressOrdinals = layout.compressed();
             final int ordinalBlockSize = compressOrdinals ? sizes.compressedOrdinalBlockSize() : sizes.packedOrdinalBlockSize();
             stream = new NumericColumnWriter.Stream(
                 compressOrdinals
-                    ? NumericPipeline.compressedOrdinalPipeline(ordinalBlockSize)
+                    ? NumericPipeline.compressedOrdinalPipeline(ordinalBlockSize, layout.terminal())
                     : NumericPipeline.runsAndOutliersPipeline(ordinalBlockSize),
                 BlockBytesCodec.forId(compressOrdinals ? BlockBytesCodec.ZSTD_ID : BlockBytesCodec.IDENTITY_ID),
                 skipCodec,
@@ -888,19 +915,60 @@ public final class StringColumnWriter {
     }
 
     /**
-     * Whether storing this column's ordinals compressed beats storing them packed. Both sides are priced as
-     * this column would actually write them — compressed through the minimal pipeline, packed through the
-     * run and patched stages, each at its own block size — over {@code sample}, the first
-     * {@link #ORDINAL_TRIAL_BLOCKS} blocks of ordinals.
+     * How a column's ordinals are stored: packed, or compressed through {@code terminal}.
+     *
+     * @param terminal the terminal of a compressed column, null for a packed one
+     */
+    private record OrdinalLayout(OrdinalTerminal terminal) {
+
+        static final OrdinalLayout PACKED = new OrdinalLayout(null);
+
+        boolean compressed() {
+            return terminal != null;
+        }
+    }
+
+    /**
+     * Picks how this column stores its ordinals, from what {@code sample}, the first
+     * {@link #ORDINAL_TRIAL_BLOCKS} blocks of them, occupies. Each layout is priced as the column would actually
+     * write it: compressed through the minimal pipeline, packed through the run and patched stages, each at its
+     * own block size.
      *
      * <p>Packing is what a column falls back to, and those stages already take out the runs and the outliers
      * a compressor would have found, so a column they handle has to stay packed: the larger block costs a
      * point read the whole of it.
+     *
+     * <p>{@code preferred} is the terminal the column was asked to use for compressed ordinals, and it is used
+     * only where it pays for what it costs:
+     * <ul>
+     *   <li>A column that the packed terminal compresses stays compressed, and takes {@code preferred} when it
+     *   saves at least {@code 1 - ORDINAL_TERMINAL_GAIN} of what the packed terminal leaves.
+     *   <li>A column that the packed terminal leaves packed is compressed through {@code preferred} only when
+     *   that leaves at most {@link #ORDINAL_SWITCH_GAIN} of the packed size, since every point read of it then
+     *   decodes the larger block.
+     * </ul>
+     *
+     * <p>The sample is the start of the column and the layout is fixed for all of it, so a column whose ordinals
+     * change after the sample can end up larger than the packed terminal would have left it.
      */
-    private static boolean compressionPaysForOrdinals(long[] sample, StringColumnOptions.Sizes sizes) throws IOException {
+    private static OrdinalLayout chooseOrdinalLayout(long[] sample, StringColumnOptions.Sizes sizes, OrdinalTerminal preferred)
+        throws IOException {
         final long packed = packedOrdinalBytes(sample, sizes.packedOrdinalBlockSize());
-        final long compressed = compressedOrdinalBytes(sample, sizes.compressedOrdinalBlockSize());
-        return packed > 0 && compressed <= packed * ORDINAL_TRIAL_GAIN;
+        if (packed <= 0) {
+            return OrdinalLayout.PACKED;
+        }
+        final int blockSize = sizes.compressedOrdinalBlockSize();
+        final OrdinalLayout compressedByDefault = new OrdinalLayout(OrdinalTerminal.FOR);
+        final long compressedDefault = compressedOrdinalBytes(sample, blockSize, OrdinalTerminal.FOR);
+        final boolean defaultCompresses = compressedDefault <= packed * ORDINAL_TRIAL_GAIN;
+        if (preferred == OrdinalTerminal.FOR) {
+            return defaultCompresses ? compressedByDefault : OrdinalLayout.PACKED;
+        }
+        final long compressedPreferred = compressedOrdinalBytes(sample, blockSize, preferred);
+        if (defaultCompresses) {
+            return compressedPreferred <= compressedDefault * ORDINAL_TERMINAL_GAIN ? new OrdinalLayout(preferred) : compressedByDefault;
+        }
+        return compressedPreferred <= packed * ORDINAL_SWITCH_GAIN ? new OrdinalLayout(preferred) : OrdinalLayout.PACKED;
     }
 
     /** What {@code sample} occupies under the pipeline and block a packed column is written with. */
@@ -917,8 +985,11 @@ public final class StringColumnWriter {
     }
 
     /** What {@code sample} occupies under the pipeline, block and codec a compressed column is written with. */
-    private static long compressedOrdinalBytes(long[] sample, int blockSize) throws IOException {
-        final NumericBlockEncoder encoder = new NumericBlockEncoder(NumericPipeline.compressedOrdinalPipeline(blockSize), blockSize);
+    private static long compressedOrdinalBytes(long[] sample, int blockSize, OrdinalTerminal terminal) throws IOException {
+        final NumericBlockEncoder encoder = new NumericBlockEncoder(
+            NumericPipeline.compressedOrdinalPipeline(blockSize, terminal),
+            blockSize
+        );
         final BlockBytesCodec codec = BlockBytesCodec.forId(BlockBytesCodec.ZSTD_ID);
         final long[] block = new long[blockSize];
         final ByteBuffersDataOutput out = new ByteBuffersDataOutput();

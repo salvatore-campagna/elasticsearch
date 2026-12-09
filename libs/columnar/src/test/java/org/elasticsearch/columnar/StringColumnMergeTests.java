@@ -11,6 +11,7 @@ package org.elasticsearch.columnar;
 
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
@@ -24,12 +25,14 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.LogDocMergePolicy;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SlowCodecReaderWrapper;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.numeric.OrdinalTerminal;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
@@ -1016,6 +1019,104 @@ public class StringColumnMergeTests extends ESTestCase {
                     assertSlots(expected(values, deleted), readBlobs(reader.leaves().get(0).reader(), FIELD));
                 }
             }
+        }
+    }
+
+    public void testSegmentsWrittenWithDifferentOrdinalTerminalsMerge() throws IOException {
+        final int docsPerSegment = 6000;
+        final String[][] values = new String[2 * docsPerSegment][];
+        String[] current = null;
+        int left = 0;
+        for (int d = 0; d < values.length; d++) {
+            if (left == 0) {
+                current = new String[] { "t" + between(0, 199), "t" + between(0, 199) };
+                left = between(1, 88);
+            }
+            values[d] = current;
+            left--;
+        }
+        final FieldType type = columnarBinaryFieldType();
+        try (Directory dir = newDirectory()) {
+            int doc = 0;
+            for (OrdinalTerminal terminal : OrdinalTerminal.values()) {
+                final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(formatWith(terminal)))
+                    .setMergePolicy(NoMergePolicy.INSTANCE);
+                try (IndexWriter writer = new IndexWriter(dir, iwc)) {
+                    for (int i = 0; i < docsPerSegment; i++, doc++) {
+                        final Document document = new Document();
+                        document.add(new Field(FIELD, encode(values[doc]), type));
+                        writer.addDocument(document);
+                    }
+                    writer.commit();
+                }
+            }
+            final IndexWriterConfig merging = new IndexWriterConfig().setCodec(columnarCodec(formatWith(OrdinalTerminal.BYTE_ALIGNED)))
+                .setMergePolicy(new LogDocMergePolicy());
+            try (IndexWriter writer = new IndexWriter(dir, merging)) {
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertEquals("force-merged to one segment", 1, reader.leaves().size());
+                assertSlots(expected(values, new boolean[values.length]), readBlobs(reader.leaves().get(0).reader(), FIELD));
+            }
+        }
+    }
+
+    public void testAnOlderWriteVersionKeepsThePackedTerminal() throws IOException {
+        final String[][] values = new String[12_000][];
+        String[] current = null;
+        int left = 0;
+        for (int d = 0; d < values.length; d++) {
+            if (left == 0) {
+                current = new String[] { "t" + between(0, 199), "t" + between(0, 199) };
+                left = between(1, 88);
+            }
+            values[d] = current;
+            left--;
+        }
+        final long packedTerminal = dataBytes(formatWith(OrdinalTerminal.FOR), values);
+        final long alignedTerminal = dataBytes(formatWith(OrdinalTerminal.BYTE_ALIGNED), values);
+        final long alignedAskedByAnOlderVersion = dataBytes(
+            formatWith(OrdinalTerminal.BYTE_ALIGNED, FormatVersion.VERSION_SKIP_INDEX_PLAIN),
+            values
+        );
+        assertThat("the column was meant to gain from the aligned terminal", alignedTerminal, lessThan(packedTerminal));
+        assertEquals("an older write version writes what the packed terminal writes", packedTerminal, alignedAskedByAnOlderVersion);
+    }
+
+    private static DocValuesFormat formatWith(OrdinalTerminal terminal) {
+        return formatWith(terminal, FormatVersion.CURRENT);
+    }
+
+    private static DocValuesFormat formatWith(OrdinalTerminal terminal, FormatVersion writeVersion) {
+        return new ColumNARDocValuesFormat(
+            (fieldName, kind) -> NumericPipeline::defaultPipeline,
+            field -> ColumnarFieldType.STRING,
+            ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
+            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT.withOrdinalTerminal(terminal)),
+            writeVersion
+        );
+    }
+
+    private static long dataBytes(DocValuesFormat format, String[][] values) throws IOException {
+        final FieldType type = columnarBinaryFieldType();
+        try (Directory dir = newDirectory()) {
+            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(format)).setUseCompoundFile(false);
+            try (IndexWriter writer = new IndexWriter(dir, iwc)) {
+                for (String[] doc : values) {
+                    final Document document = new Document();
+                    document.add(new Field(FIELD, encode(doc), type));
+                    writer.addDocument(document);
+                }
+                writer.commit();
+            }
+            long bytes = 0;
+            for (String file : dir.listAll()) {
+                if (file.endsWith(".cnd")) {
+                    bytes += dir.fileLength(file);
+                }
+            }
+            return bytes;
         }
     }
 

@@ -12,6 +12,7 @@ package org.elasticsearch.columnar.string;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.numeric.OrdinalTerminal;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 
@@ -83,7 +84,7 @@ public class OrdinalEncodingTests extends ColumnarStringTestCase {
         );
         assertArrayEquals(
             "a compressed column leaves the repetition in the bytes the codec reaches",
-            NumericPipeline.compressedOrdinalPipeline(ordinals.blockSize()).transformIds(),
+            NumericPipeline.compressedOrdinalPipeline(ordinals.blockSize(), OrdinalTerminal.FOR).transformIds(),
             ordinals.transformIds()
         );
     }

@@ -10,6 +10,7 @@
 package org.elasticsearch.columnar.string;
 
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.numeric.OrdinalTerminal;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 
@@ -33,6 +34,9 @@ import org.elasticsearch.columnar.substrate.ChunkCodec;
  * @param membershipBitsPerValue bits a plain column spends per value on a Bloom filter of each compressed chunk, which a
  *                     term query uses to skip chunks that cannot hold the term; zero writes none. A column with a bounds
  *                     skip index does not write one, as a column has one skip region
+ * @param ordinalTerminal the terminal a dictionary column asks for to write its compressed ordinals. The writer uses it
+ *                     only where its trial finds that it pays, and otherwise writes the ordinals packed, or compressed
+ *                     through {@link OrdinalTerminal#FOR}
  */
 public record StringColumnOptions(
     DictionaryPolicy dictionary,
@@ -42,7 +46,8 @@ public record StringColumnOptions(
     boolean singleValued,
     boolean enableSkipIndex,
     boolean enablePlainSkipIndex,
-    int membershipBitsPerValue
+    int membershipBitsPerValue,
+    OrdinalTerminal ordinalTerminal
 ) {
 
     /** Options with no membership filter. */
@@ -55,7 +60,7 @@ public record StringColumnOptions(
         boolean enableSkipIndex,
         boolean enablePlainSkipIndex
     ) {
-        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, 0);
+        this(dictionary, summary, chunkCodec, sizes, singleValued, enableSkipIndex, enablePlainSkipIndex, 0, OrdinalTerminal.FOR);
     }
 
     /**
@@ -222,6 +227,14 @@ public record StringColumnOptions(
 
     public static final boolean DEFAULT_ENABLE_PLAIN_SKIP_INDEX = false;
 
+    /**
+     * The terminal a column asks for to write its compressed ordinals. {@link OrdinalTerminal#BYTE_ALIGNED} compresses
+     * better where ordinals repeat but reads slower, and the writer takes it only where its trial says it pays, see
+     * {@link StringColumnWriter}. The default stays on the packed terminal until that choice has measurements on
+     * real columns behind it.
+     */
+    public static final OrdinalTerminal DEFAULT_ORDINAL_TERMINAL = OrdinalTerminal.FOR;
+
     public static final StringColumnOptions DEFAULT = new StringColumnOptions(
         DEFAULT_DICTIONARY,
         DEFAULT_SUMMARY,
@@ -229,7 +242,9 @@ public record StringColumnOptions(
         DEFAULT_SIZES,
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
-        DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+        DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+        0,
+        DEFAULT_ORDINAL_TERMINAL
     );
 
     /**
@@ -255,7 +270,9 @@ public record StringColumnOptions(
         ),
         DEFAULT_SINGLE_VALUED,
         DEFAULT_ENABLE_SKIP_INDEX,
-        DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+        DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+        0,
+        DEFAULT_ORDINAL_TERMINAL
     );
 
     public StringColumnOptions {
@@ -274,6 +291,9 @@ public record StringColumnOptions(
         if (membershipBitsPerValue < 0) {
             throw new IllegalArgumentException("membershipBitsPerValue must not be negative, got " + membershipBitsPerValue);
         }
+        if (ordinalTerminal == null) {
+            throw new IllegalArgumentException("an ordinal terminal is required; use OrdinalTerminal.FOR for the packed one");
+        }
     }
 
     /**
@@ -290,7 +310,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            ordinalTerminal
         );
     }
 
@@ -304,7 +325,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            ordinalTerminal
         );
     }
 
@@ -318,7 +340,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            ordinalTerminal
         );
     }
 
@@ -332,7 +355,8 @@ public record StringColumnOptions(
             singleValued,
             false,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            ordinalTerminal
         );
     }
 
@@ -345,7 +369,8 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            ordinalTerminal
         );
     }
 
@@ -359,7 +384,23 @@ public record StringColumnOptions(
             singleValued,
             enableSkipIndex,
             enablePlainSkipIndex,
-            membershipBitsPerValue
+            membershipBitsPerValue,
+            ordinalTerminal
+        );
+    }
+
+    /** These options with the ordinals of a dictionary column written through {@code terminal} once they are stored compressed. */
+    public StringColumnOptions withOrdinalTerminal(OrdinalTerminal terminal) {
+        return new StringColumnOptions(
+            dictionary,
+            summary,
+            chunkCodec,
+            sizes,
+            singleValued,
+            enableSkipIndex,
+            enablePlainSkipIndex,
+            membershipBitsPerValue,
+            terminal
         );
     }
 }

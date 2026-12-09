@@ -56,6 +56,7 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
         final IndexVersion beforeValuesLength = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_VALUES_LENGTH);
         final IndexVersion beforeNoNullSlots = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS);
         final IndexVersion beforeFilter = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER);
+        final IndexVersion beforeByteAligned = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_BYTE_ALIGNED_ORDINALS);
         assertEquals(FormatVersion.BASELINE, ColumnarDocValuesFormatSelector.writeVersion(beforeSkip));
         assertEquals(
             FormatVersion.BASELINE,
@@ -93,11 +94,24 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
                 IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, beforeFilter)
             )
         );
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER));
+        assertEquals(
+            FormatVersion.VERSION_MEMBERSHIP_FILTER,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        assertEquals(
+            FormatVersion.VERSION_MEMBERSHIP_FILTER,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, beforeByteAligned)
+            )
+        );
+        assertEquals(
+            FormatVersion.VERSION_BYTE_ALIGNED_ORDINALS,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_BYTE_ALIGNED_ORDINALS)
+        );
         assertEquals(
             FormatVersion.CURRENT,
             ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_BYTE_ALIGNED_ORDINALS, IndexVersion.current())
             )
         );
     }

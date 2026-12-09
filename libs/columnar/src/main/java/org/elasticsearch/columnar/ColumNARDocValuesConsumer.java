@@ -34,6 +34,7 @@ import org.elasticsearch.columnar.numeric.NumericColumnValues;
 import org.elasticsearch.columnar.numeric.NumericColumnWriter;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.NumericPipelineSelector;
+import org.elasticsearch.columnar.numeric.OrdinalTerminal;
 import org.elasticsearch.columnar.numeric.SkipIndexCodec;
 import org.elasticsearch.columnar.string.BestCoverage;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
@@ -142,6 +143,10 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         }
         if (options.membershipBitsPerValue() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER) == false) {
             options = options.withMembershipFilter(0);
+        }
+        if (options.ordinalTerminal() != OrdinalTerminal.FOR
+            && writeVersion.onOrAfter(FormatVersion.VERSION_BYTE_ALIGNED_ORDINALS) == false) {
+            options = options.withOrdinalTerminal(OrdinalTerminal.FOR);
         }
         return options;
     }
