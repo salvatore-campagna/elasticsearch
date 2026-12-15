@@ -493,9 +493,7 @@ public class PerFieldFormatSupplier {
                     "field [" + field + "] is written as a ColumNAR string column but its mapper has no string options"
                 );
             }
-            final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
-                ? fieldOptions.withPlainSkipIndex(true)
-                : fieldOptions;
+            final StringColumnOptions options = fieldOptions.withoutSkipIndex().withPlainSkipIndex(false).withAdaptivePlainSkipIndex(false);
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }
