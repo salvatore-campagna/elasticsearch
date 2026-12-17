@@ -25,11 +25,8 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
+import static org.hamcrest.Matchers.lessThan;
 
-/**
- * Term-set matching over every column shape that answers it differently: ordinal-set evaluation over a dictionary,
- * byte scanning over plain. Each path is checked against the documents themselves.
- */
 public class StringAnyOfTests extends ColumnarStringTestCase {
 
     public void testPlain() throws IOException {
@@ -235,6 +232,24 @@ public class StringAnyOfTests extends ColumnarStringTestCase {
             final TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(anyOf(reader, adjacent));
             assertNotNull(twoPhase);
             assertEquals("every query term resolved, so no escape can match", 0f, twoPhase.matchCost(), 0f);
+        });
+    }
+
+    public void testTermsInMoreRunsThanAWindowTakesSkipTheValuesBetweenThem() throws IOException {
+        final NavigableSet<BytesRef> terms = termsOf("alpha", "bravo", "delta");
+        final int perValue = 20_000;
+        final BytesRef[] docValues = new BytesRef[TERMS.length * perValue];
+        for (int d = 0; d < docValues.length; d++) {
+            // Each value in one block, in an order that is not term order.
+            docValues[d] = new BytesRef(TERMS[(d / perValue + 2) % TERMS.length]);
+        }
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), dictionaryPolicy(), (m, reader) -> {
+            assertTrue("expected a dictionary, got " + m.layout(), reader.hasDictionary());
+            assertFalse("the column must not be in term order", reader.valuesSorted());
+            assertEquals(expectedAnyOf(docValues, terms), matched(anyOf(reader, terms)));
+            final int visited = matched(TwoPhaseIterator.unwrap(anyOf(reader, terms)).approximation()).size();
+            // Whole intervals of a value between the terms are skipped, so fewer than one such value is visited on top.
+            assertThat(visited, lessThan((terms.size() + 1) * perValue));
         });
     }
 

@@ -111,9 +111,30 @@ public class OrdinalRangePresenceTests extends ESTestCase {
             everyDoc(20)
         );
         final Skipper skipper = new Skipper(column);
-        final OrdinalRangePresence presence = new OrdinalRangePresence(new Presence(column.present), skipper, 5, 5);
+        final OrdinalRangePresence presence = new OrdinalRangePresence(new Presence(column.present), skipper, new long[] { 5, 5 });
         assertEquals(16, presence.nextDoc());
         assertEquals(2, skipper.advances);
+    }
+
+    public void testAnIntervalBetweenTwoRunsIsSkipped() throws IOException {
+        final Column column = new Column(new int[] { 3, 7, 11 }, new long[] { 1, 7, 12 }, new long[] { 1, 7, 12 }, everyDoc(12));
+        final OrdinalRangePresence presence = column.presence(new long[] { 1, 1, 12, 12 });
+        final List<Integer> actual = new ArrayList<>();
+        for (int doc = presence.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = presence.nextDoc()) {
+            actual.add(doc);
+        }
+        assertEquals(List.of(0, 1, 2, 3, 8, 9, 10, 11), actual);
+    }
+
+    public void testOnlyIntervalsThatCanHoldOneOfTheRunsAreVisited() throws IOException {
+        final Column column = randomColumn();
+        final long[] runs = randomRuns();
+        final OrdinalRangePresence presence = column.presence(runs);
+        final List<Integer> actual = new ArrayList<>();
+        for (int doc = presence.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = presence.nextDoc()) {
+            actual.add(doc);
+        }
+        assertEquals(column.docsInIntervalsThatCanMatch(runs), actual);
     }
 
     public void testDocumentsBeyondTheLastIntervalAreKept() throws IOException {
@@ -123,6 +144,17 @@ public class OrdinalRangePresenceTests extends ESTestCase {
         assertEquals(100, presence.nextDoc());
         assertEquals(200, presence.docIDRunEnd());
         assertEquals(150, presence.advance(150));
+    }
+
+    private static long[] randomRuns() {
+        final long[] runs = new long[2 * between(1, 4)];
+        long ordinal = between(0, 3);
+        for (int run = 0; run < runs.length; run += 2) {
+            runs[run] = ordinal;
+            runs[run + 1] = ordinal + between(0, 1);
+            ordinal = runs[run + 1] + between(2, 5);
+        }
+        return runs;
     }
 
     private static Column mixedColumn(int[] present) {
@@ -179,7 +211,11 @@ public class OrdinalRangePresenceTests extends ESTestCase {
         }
 
         OrdinalRangePresence presence(long low, long high) {
-            return new OrdinalRangePresence(new Presence(present), new Skipper(this), low, high);
+            return presence(new long[] { low, high });
+        }
+
+        OrdinalRangePresence presence(long[] runs) {
+            return new OrdinalRangePresence(new Presence(present), new Skipper(this), runs);
         }
 
         boolean isPresent(int doc) {
@@ -187,11 +223,18 @@ public class OrdinalRangePresenceTests extends ESTestCase {
         }
 
         List<Integer> docsInIntervalsThatCanMatch(long low, long high) {
+            return docsInIntervalsThatCanMatch(new long[] { low, high });
+        }
+
+        List<Integer> docsInIntervalsThatCanMatch(long[] runs) {
             final List<Integer> docs = new ArrayList<>();
             for (int doc : present) {
                 final int interval = intervalOf(doc);
-                if (maxs[interval] >= low && mins[interval] <= high) {
-                    docs.add(doc);
+                for (int run = 0; run < runs.length; run += 2) {
+                    if (maxs[interval] >= runs[run] && mins[interval] <= runs[run + 1]) {
+                        docs.add(doc);
+                        break;
+                    }
                 }
             }
             return docs;

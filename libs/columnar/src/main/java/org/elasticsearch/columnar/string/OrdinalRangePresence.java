@@ -15,7 +15,7 @@ import org.elasticsearch.columnar.substrate.ColumnIterator;
 import java.io.IOException;
 
 /**
- * The documents that hold a value, without those of an interval whose ordinal bounds miss a range of ordinals.
+ * The documents that hold a value, without those of an interval whose ordinal bounds miss every run of ordinals.
  * An ordinal window reads the blocks of the slots between two documents to find the next one it holds, so the
  * span has to be closed to it: once it finds nothing in an interval it would decode every block of the intervals
  * after it that hold nothing either. This iterator steps over such a span, and ends a run of documents at the
@@ -33,8 +33,7 @@ final class OrdinalRangePresence extends ColumnIterator {
 
     private final ColumnIterator presence;
     private final DocValuesSkipper skipper;
-    private final long lowOrdinal;
-    private final long highOrdinal;
+    private final long[] runs;
     private final boolean escapesCanMatch;
     private final long escapeOrdinal;
     private final PlainSkipKind.Reader escapeFilters;
@@ -44,13 +43,12 @@ final class OrdinalRangePresence extends ColumnIterator {
     private int highestExcludedLevel = -1;
 
     /**
-     * @param presence    the documents that hold a value
-     * @param skipper     the bounds of the ordinals by interval
-     * @param lowOrdinal  the smallest ordinal in the range
-     * @param highOrdinal the largest ordinal in the range
+     * @param presence the documents that hold a value
+     * @param skipper  the bounds of the ordinals by interval
+     * @param runs     the ordinals the query is for, as ascending pairs of first and last ordinal, both included
      */
-    OrdinalRangePresence(ColumnIterator presence, DocValuesSkipper skipper, long lowOrdinal, long highOrdinal) {
-        this(presence, skipper, lowOrdinal, highOrdinal, false, Long.MAX_VALUE, null, null);
+    OrdinalRangePresence(ColumnIterator presence, DocValuesSkipper skipper, long[] runs) {
+        this(presence, skipper, runs, false, Long.MAX_VALUE, null, null);
     }
 
     /**
@@ -62,8 +60,7 @@ final class OrdinalRangePresence extends ColumnIterator {
     OrdinalRangePresence(
         ColumnIterator presence,
         DocValuesSkipper skipper,
-        long lowOrdinal,
-        long highOrdinal,
+        long[] runs,
         boolean escapesCanMatch,
         long escapeOrdinal,
         PlainSkipKind.Reader escapeFilters,
@@ -71,8 +68,7 @@ final class OrdinalRangePresence extends ColumnIterator {
     ) {
         this.presence = presence;
         this.skipper = skipper;
-        this.lowOrdinal = lowOrdinal;
-        this.highOrdinal = highOrdinal;
+        this.runs = runs;
         this.escapesCanMatch = escapesCanMatch;
         this.escapeOrdinal = escapeOrdinal;
         this.escapeFilters = escapeFilters;
@@ -146,15 +142,32 @@ final class OrdinalRangePresence extends ColumnIterator {
 
     private boolean excludes(int level) throws IOException {
         final long max = skipper.maxValue(level);
-        // An empty range holds no ordinal, whatever the bounds are.
-        if (lowOrdinal <= highOrdinal && max >= lowOrdinal && skipper.minValue(level) <= highOrdinal) {
+        if (mayHoldWantedOrdinal(skipper.minValue(level), max)) {
             return false;
         }
-        // No ordinal of the range is in it, so only an escape can be a match.
+        // No ordinal of the runs is in it, so only an escape can be a match.
         if (escapesCanMatch == false || max < escapeOrdinal) {
             return true;
         }
         return escapeFilters != null
             && escapeFilters.mayMatchInDocs(skipper.minDocID(level), skipper.maxDocID(level), escapeQuery) == false;
+    }
+
+    /**
+     * Whether an interval whose ordinals are within {@code min} and {@code max} can hold one of the runs.
+     */
+    private boolean mayHoldWantedOrdinal(long min, long max) {
+        // The first run that does not end before min is the only one that needs a look.
+        int low = 0;
+        int high = runs.length / 2;
+        while (low < high) {
+            final int mid = (low + high) >>> 1;
+            if (runs[2 * mid + 1] < min) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return 2 * low < runs.length && runs[2 * low] <= max;
     }
 }
