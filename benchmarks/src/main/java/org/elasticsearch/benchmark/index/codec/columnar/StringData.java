@@ -12,6 +12,8 @@ package org.elasticsearch.benchmark.index.codec.columnar;
 import org.apache.lucene.util.BytesRef;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.Random;
 
 /**
@@ -335,6 +337,37 @@ public enum StringData {
                 vocabulary[i] = new String(chars);
             }
             return skewed(vocabulary, count, random, 0.0);
+        }
+    },
+
+    /**
+     * A trace id under an index sorted by service then trace id: twelve service blocks, each a run of empty ids
+     * followed by 32 byte ids in term order, with 73% of the values empty.
+     */
+    SERVICE_THEN_TRACE_ID {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final int services = 12;
+            final BytesRef empty = bytes("");
+            final BytesRef[] values = new BytesRef[count];
+            int next = 0;
+            for (int service = 0; service < services; service++) {
+                final int end = (int) ((long) count * (service + 1) / services);
+                final int blockSize = end - next;
+                final int emptyCount = (int) (blockSize * 0.73);
+                final BytesRef[] ids = new BytesRef[blockSize - emptyCount];
+                for (int i = 0; i < ids.length; i++) {
+                    ids[i] = bytes(String.format(Locale.ROOT, "%016x%016x", random.nextLong(), random.nextLong()));
+                }
+                Arrays.sort(ids);
+                for (int i = 0; i < emptyCount; i++) {
+                    values[next++] = empty;
+                }
+                for (BytesRef id : ids) {
+                    values[next++] = id;
+                }
+            }
+            return values;
         }
     },
 

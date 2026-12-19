@@ -27,10 +27,13 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.LogByteSizeMergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LeafCollector;
+import org.apache.lucene.search.MultiTermQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreMode;
@@ -62,6 +65,7 @@ import org.elasticsearch.index.codec.Elasticsearch96Codec;
 import org.elasticsearch.index.codec.tsdb.BinaryDVCompressionMode;
 import org.elasticsearch.index.codec.tsdb.es819.ES819TSDBDocValuesFormat;
 import org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormatFactory;
+import org.elasticsearch.lucene.queries.XSortedSetDocValuesRangeQuery;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.io.Closeable;
@@ -488,6 +492,28 @@ public enum StringFormat {
          * and plain columns compare bytes.
          */
         long queryRange(BytesRef lower, BytesRef upper) throws IOException;
+
+        /** The prefix as the query a keyword field builds for it today. */
+        default long queryPrefixAsBuilt(BytesRef prefix) throws IOException {
+            return queryPrefix(prefix);
+        }
+
+        /** The prefix as the range {@code [prefix, successor(prefix))}, the rewrite under test. */
+        long queryPrefixAsRange(BytesRef prefix) throws IOException;
+    }
+
+    /** The smallest value above every value starting with {@code prefix}, or null when none exists. */
+    static BytesRef prefixSuccessor(BytesRef prefix) {
+        int length = prefix.length;
+        while (length > 0 && prefix.bytes[prefix.offset + length - 1] == (byte) 0xFF) {
+            length--;
+        }
+        if (length == 0) {
+            return null;
+        }
+        final byte[] bytes = Arrays.copyOfRange(prefix.bytes, prefix.offset, prefix.offset + length);
+        bytes[length - 1]++;
+        return new BytesRef(bytes);
     }
 
     /**
@@ -583,6 +609,15 @@ public enum StringFormat {
                 searcher,
                 directoryReader.leaves().get(0),
                 new ColumnarStringRangeQuery(FIELD, lower, true, upper, true, false, ScanBudget.UNLIMITED)
+            );
+        }
+
+        @Override
+        public long queryPrefixAsRange(BytesRef prefix) throws IOException {
+            return bulkCount(
+                searcher,
+                directoryReader.leaves().get(0),
+                new ColumnarStringRangeQuery(FIELD, prefix, true, prefixSuccessor(prefix), false, false, ScanBudget.UNLIMITED)
             );
         }
 
@@ -894,6 +929,28 @@ public enum StringFormat {
                 return found;
             }
             return bulkCount(searcher, reader.leaves().get(0), SortedDocValuesField.newSlowRangeQuery(FIELD, lower, upper, true, true));
+        }
+
+        @Override
+        public long queryPrefixAsBuilt(BytesRef prefix) throws IOException {
+            requireSortedDocValues();
+            return bulkCount(searcher, reader.leaves().get(0), new PrefixQuery(new Term(FIELD, prefix), MultiTermQuery.DOC_VALUES_REWRITE));
+        }
+
+        @Override
+        public long queryPrefixAsRange(BytesRef prefix) throws IOException {
+            requireSortedDocValues();
+            return bulkCount(
+                searcher,
+                reader.leaves().get(0),
+                XSortedSetDocValuesRangeQuery.newSlowRangeQuery(FIELD, prefix, prefixSuccessor(prefix), true, false)
+            );
+        }
+
+        private void requireSortedDocValues() {
+            if (format == ES819_BINARY) {
+                throw new UnsupportedOperationException("binary doc values have no sorted doc values query");
+            }
         }
 
         @Override
