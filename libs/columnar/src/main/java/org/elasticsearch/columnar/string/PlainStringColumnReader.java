@@ -238,6 +238,9 @@ public final class PlainStringColumnReader extends StringColumnReader {
      */
     @Override
     protected DocIdSetIterator unorderedMatches(BytesRef prefix, BytesRef exact) throws IOException {
+        if (exact == null && prefix.length > 0) {
+            return unorderedRangeMatches(prefix, true, prefixSuccessor(prefix), false);
+        }
         final BytesRef target = exact != null ? exact : prefix;
         final SlotWindow window = lengthWindow(target.length, exact != null ? target.length : Integer.MAX_VALUE);
         final PlainSkipQuery query = exact != null ? PlainSkipQuery.term(exact) : PlainSkipQuery.prefix(prefix);

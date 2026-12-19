@@ -740,6 +740,25 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
     }
 
     /**
+     * The smallest byte string above every value that starts with {@code prefix}, so that a value starts with
+     * the prefix exactly when it lies in {@code [prefix, successor)}. It is {@code prefix} with its trailing
+     * {@code 0xFF} bytes dropped and its last remaining byte incremented, or null when nothing remains and
+     * the range is open above.
+     */
+    static BytesRef prefixSuccessor(BytesRef prefix) {
+        int length = prefix.length;
+        while (length > 0 && prefix.bytes[prefix.offset + length - 1] == (byte) 0xFF) {
+            length--;
+        }
+        if (length == 0) {
+            return null;
+        }
+        final byte[] bytes = Arrays.copyOfRange(prefix.bytes, prefix.offset, prefix.offset + length);
+        bytes[length - 1]++;
+        return new BytesRef(bytes);
+    }
+
+    /**
      * The first rank at or after {@code from} whose value sorts at or after {@code target}. Doubling the step
      * before bisecting the bracket costs reads proportional to the distance rather than to the column, and
      * keeps them close enough together to share a decoded block. A search confined to a chunk window starts at
