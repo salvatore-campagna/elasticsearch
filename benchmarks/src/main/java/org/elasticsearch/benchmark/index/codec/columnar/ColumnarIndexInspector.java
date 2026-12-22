@@ -45,7 +45,7 @@ import java.util.TreeMap;
  * of its stored values. The doc values format of every field comes from the field info the writer recorded, so an index written
  * by another format is identified, not guessed.
  *
- * <pre>{@code ./gradlew -p benchmarks inspectColumnar --args="<index directory> <output directory>"}</pre>
+ * <pre>{@code ./gradlew -p benchmarks inspectColumnar --args="<index directory> <output directory> [<index directory> <output directory>]..."}</pre>
  *
  * <p>Writes {@code segments.csv} (bytes per segment, scope and file extension, where an inner row is a file inside a compound file) and {@code fields.csv} (one row per segment and field).
  * The index directory must be stable: a closed index, or a copy taken while the node is stopped.
@@ -69,12 +69,20 @@ public final class ColumnarIndexInspector {
     private ColumnarIndexInspector() {}
 
     public static void main(final String[] args) throws IOException {
-        if (args.length != 2) {
-            throw new IllegalArgumentException("usage: inspectColumnar --args=\"<index directory> <output directory>\"");
+        if (args.length == 0 || args.length % 2 != 0) {
+            throw new IllegalArgumentException(
+                "usage: inspectColumnar --args=\"<index directory> <output directory> [<index directory> <output directory>]...\""
+            );
         }
-        final Path output = Files.createDirectories(Path.of(args[1]));
+        for (int i = 0; i < args.length; i += 2) {
+            inspect(Path.of(args[i]), Path.of(args[i + 1]));
+        }
+    }
+
+    private static void inspect(final Path indexDirectory, final Path outputDirectory) throws IOException {
+        final Path output = Files.createDirectories(outputDirectory);
         try (
-            Directory directory = new MMapDirectory(Path.of(args[0]));
+            Directory directory = new MMapDirectory(indexDirectory);
             DirectoryReader reader = DirectoryReader.open(directory);
             BufferedWriter segments = Files.newBufferedWriter(output.resolve("segments.csv"), StandardCharsets.UTF_8);
             BufferedWriter fields = Files.newBufferedWriter(output.resolve("fields.csv"), StandardCharsets.UTF_8)
