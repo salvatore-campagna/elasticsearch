@@ -47,6 +47,7 @@ import static org.hamcrest.Matchers.equalTo;
 public class ColumnarStringLayoutExperimentTests extends ESTestCase {
 
     private static final String FIELD = "value";
+    private static final double DEFAULT_BAR = StringColumnOptions.DEFAULT_DICTIONARY.minCoverage();
 
     private record Column(
         boolean dictionary,
@@ -70,8 +71,8 @@ public class ColumnarStringLayoutExperimentTests extends ESTestCase {
         for (Shape shape : Shape.values()) {
             final BytesRef[] values = values(shape, new Random(randomLong()));
             final int segmentSize = values.length / between(2, 4);
-            final List<Column> adaptive = write(ColumnarStringLayout.ADAPTIVE, values, segmentSize, false);
-            final List<Column> surveyed = write(ColumnarStringLayout.PLAIN_SURVEYED, values, segmentSize, false);
+            final List<Column> adaptive = write(ColumnarStringLayout.ADAPTIVE, DEFAULT_BAR, values, segmentSize, false);
+            final List<Column> surveyed = write(ColumnarStringLayout.PLAIN_SURVEYED, DEFAULT_BAR, values, segmentSize, false);
             assertThat(shape.toString(), surveyed.size(), equalTo(adaptive.size()));
             for (int segment = 0; segment < adaptive.size(); segment++) {
                 final Column expected = adaptive.get(segment);
@@ -100,8 +101,8 @@ public class ColumnarStringLayoutExperimentTests extends ESTestCase {
         for (Shape shape : Shape.values()) {
             final BytesRef[] values = values(shape, new Random(randomLong()));
             final int segmentSize = values.length / between(2, 4);
-            final Column adaptive = write(ColumnarStringLayout.ADAPTIVE, values, segmentSize, true).get(0);
-            final Column surveyed = write(ColumnarStringLayout.PLAIN_SURVEYED, values, segmentSize, true).get(0);
+            final Column adaptive = write(ColumnarStringLayout.ADAPTIVE, DEFAULT_BAR, values, segmentSize, true).get(0);
+            final Column surveyed = write(ColumnarStringLayout.PLAIN_SURVEYED, DEFAULT_BAR, values, segmentSize, true).get(0);
             int onlyInAdaptive = 0;
             int differentCount = 0;
             for (Map.Entry<String, Long> entry : adaptive.summary().entrySet()) {
@@ -142,14 +143,28 @@ public class ColumnarStringLayoutExperimentTests extends ESTestCase {
     public void testAdaptiveArmAdmitsADictionaryOnDictionaryEligibleShapes() throws IOException {
         for (Shape shape : List.of(Shape.ZIPF_VOCABULARY, Shape.HEAD_AND_TAIL)) {
             final BytesRef[] values = values(shape, new Random(randomLong()));
-            final List<Column> adaptive = write(ColumnarStringLayout.ADAPTIVE, values, values.length, false);
+            final List<Column> adaptive = write(ColumnarStringLayout.ADAPTIVE, DEFAULT_BAR, values, values.length, false);
             assertTrue(shape + " should have earned a dictionary", adaptive.get(0).dictionary());
         }
     }
 
+    public void testDictionaryAllBuildsADictionaryBelowTheShippedBar() throws IOException {
+        final BytesRef[] values = headAndTail(40_000, between(random(), 4, 64), 0.3 + random().nextDouble() * 0.4, random());
+        final Column adaptive = write(ColumnarStringLayout.ADAPTIVE, DEFAULT_BAR, values, values.length, false).get(0);
+        final Column all = write(ColumnarStringLayout.DICTIONARY_ALL, DEFAULT_BAR, values, values.length, false).get(0);
+        assertFalse("below the bar the survey keeps PLAIN", adaptive.dictionary());
+        assertTrue("dictionary_all names the head anyway", all.dictionary());
+    }
+
+    public void testTheMinimumCoverageMovesTheBarOfTheAdaptiveLayout() throws IOException {
+        final BytesRef[] values = headAndTail(40_000, between(random(), 4, 64), 0.5, random());
+        assertFalse(write(ColumnarStringLayout.ADAPTIVE, DEFAULT_BAR, values, values.length, false).get(0).dictionary());
+        assertTrue(write(ColumnarStringLayout.ADAPTIVE, 0.3, values, values.length, false).get(0).dictionary());
+    }
+
     public void testPlainArmDoesNotSurveyOrSummarise() throws IOException {
         final BytesRef[] values = values(Shape.ZIPF_VOCABULARY, new Random(randomLong()));
-        final Column plain = write(ColumnarStringLayout.PLAIN, values, values.length, false).get(0);
+        final Column plain = write(ColumnarStringLayout.PLAIN, DEFAULT_BAR, values, values.length, false).get(0);
         assertFalse(plain.dictionary());
         assertFalse(plain.hasSummary());
     }
@@ -206,9 +221,18 @@ public class ColumnarStringLayoutExperimentTests extends ESTestCase {
         return builder.substring(0, Math.max(length, prefix.length()));
     }
 
-    private List<Column> write(final ColumnarStringLayout layout, final BytesRef[] values, final int segmentSize, final boolean merge)
-        throws IOException {
-        final StringColumnOptions options = PerFieldFormatSupplier.ColumnarFields.withLayout(StringColumnOptions.DEFAULT, layout);
+    private List<Column> write(
+        final ColumnarStringLayout layout,
+        final double minCoverage,
+        final BytesRef[] values,
+        final int segmentSize,
+        final boolean merge
+    ) throws IOException {
+        final StringColumnOptions options = PerFieldFormatSupplier.ColumnarFields.withLayout(
+            StringColumnOptions.DEFAULT,
+            layout,
+            minCoverage
+        );
         final DocValuesFormat format = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,

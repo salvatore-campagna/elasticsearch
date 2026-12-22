@@ -493,19 +493,30 @@ public class PerFieldFormatSupplier {
             };
         }
 
-        static StringColumnOptions withLayout(final StringColumnOptions options, final IndexSettings.ColumnarStringLayout layout) {
+        /**
+         * The options of a string column under an experiment layout. A {@code minCoverage} other than the shipped bar replaces the
+         * bar of every layout that keeps the shipped dictionary policy.
+         */
+        static StringColumnOptions withLayout(
+            final StringColumnOptions options,
+            final IndexSettings.ColumnarStringLayout layout,
+            final double minCoverage
+        ) {
             if (options.dictionary().enabled() == false) {
                 return options;
             }
-            final DictionaryPolicy dictionary = options.dictionary();
+            final DictionaryPolicy shipped = options.dictionary();
+            final double bar = minCoverage == StringColumnOptions.DEFAULT_DICTIONARY.minCoverage() ? shipped.minCoverage() : minCoverage;
+            final DictionaryPolicy dictionary = new DictionaryPolicy(shipped.maxBytes(), bar, shipped.maxShareOfColumn());
             return switch (layout) {
-                case ADAPTIVE -> options;
+                case ADAPTIVE -> options.withPolicies(dictionary, options.summary());
                 case PLAIN -> options.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE);
-                case PLAIN_SURVEYED -> options.withPolicies(
-                    new DictionaryPolicy(dictionary.maxBytes(), dictionary.minCoverage(), 0.0),
+                case PLAIN_SURVEYED -> options.withPolicies(new DictionaryPolicy(dictionary.maxBytes(), bar, 0.0), options.summary());
+                case EXACT -> options.withPolicies(dictionary, SummaryPolicy.sized(EXACT_SURVEY_SUMMARY_BYTES));
+                case DICTIONARY_ALL -> options.withPolicies(
+                    new DictionaryPolicy(dictionary.maxBytes(), 0.0, Double.MAX_VALUE),
                     options.summary()
                 );
-                case EXACT -> options.withPolicies(dictionary, SummaryPolicy.sized(EXACT_SURVEY_SUMMARY_BYTES));
             };
         }
 
@@ -537,7 +548,8 @@ public class PerFieldFormatSupplier {
             }
             final StringColumnOptions layoutOptions = withLayout(
                 fieldOptions,
-                mapperService.getIndexSettings().columnarExperimentStringLayout()
+                mapperService.getIndexSettings().columnarExperimentStringLayout(),
+                mapperService.getIndexSettings().columnarExperimentDictionaryMinCoverage()
             );
             // The primary sort field is in order, which its bounds already serve; a filter would not be written for it.
             final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)

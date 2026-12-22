@@ -942,6 +942,27 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertEquals("the dictionary policy is what the survey is compared against", adaptive.dictionary(), exact.dictionary());
         assertThat(exact.summary().maxBytes(), greaterThan(adaptive.summary().maxBytes()));
         assertEquals(adaptive.sizes(), exact.sizes());
+
+        final StringColumnOptions all = stringOptionsWithLayout(mode, version, "dictionary_all", "category");
+        assertEquals("no coverage bar", 0.0, all.dictionary().minCoverage(), 0.0);
+        assertEquals("no share cap", Double.MAX_VALUE, all.dictionary().maxShareOfColumn(), 0.0);
+        assertEquals(adaptive.dictionary().maxBytes(), all.dictionary().maxBytes());
+        assertEquals("the summary is the shipped one", adaptive.summary(), all.summary());
+    }
+
+    public void testExperimentalMinimumCoverageReplacesTheShippedBar() throws IOException {
+        final IndexMode mode = randomColumnarMode();
+        final IndexVersion version = randomColumnarEligibleIndexVersion();
+        final double bar = randomDoubleBetween(0.0, 0.89, true);
+        final Settings settings = Settings.builder()
+            .put(IndexSettings.COLUMNAR_EXPERIMENT_DICTIONARY_MIN_COVERAGE_SETTING.getKey(), bar)
+            .build();
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, version, settings);
+        final StringColumnOptions options = supplier.columnarFields().stringOptions("category", ColumnarFieldType.STRING);
+        assertEquals(bar, options.dictionary().minCoverage(), 0.0);
+        assertEquals(StringColumnOptions.DEFAULT_DICTIONARY.maxBytes(), options.dictionary().maxBytes());
+        assertEquals(StringColumnOptions.DEFAULT_DICTIONARY.maxShareOfColumn(), options.dictionary().maxShareOfColumn(), 0.0);
+        assertEquals(DictionaryPolicy.NONE, supplier.columnarFields().stringOptions("body", ColumnarFieldType.STRING).dictionary());
     }
 
     public void testExperimentalCodecEs819KeepsKeywordFieldsOutOfTheColumnarCodec() throws IOException {
@@ -958,7 +979,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         final IndexVersion version = randomColumnarEligibleIndexVersion();
         final StringColumnOptions adaptive = stringOptionsWithLayout(mode, version, "adaptive", "body");
         assertEquals(DictionaryPolicy.NONE, adaptive.dictionary());
-        for (String layout : List.of("plain", "plain_surveyed", "exact")) {
+        for (String layout : List.of("plain", "plain_surveyed", "exact", "dictionary_all")) {
             assertEquals(layout, adaptive, stringOptionsWithLayout(mode, version, layout, "body"));
         }
     }

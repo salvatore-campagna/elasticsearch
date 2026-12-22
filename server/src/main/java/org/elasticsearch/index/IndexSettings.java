@@ -18,6 +18,7 @@ import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.settings.AbstractScopedSettings;
 import org.elasticsearch.common.settings.IndexScopedSettings;
@@ -1342,7 +1343,9 @@ public final class IndexSettings {
         /** The shipped survey and summary with a share cap of zero: the survey runs, the summary is written and no dictionary is admitted. */
         PLAIN_SURVEYED,
         /** The shipped dictionary policy, with a summary cap large enough that the survey never evicts. */
-        EXACT
+        EXACT,
+        /** The shipped byte budget and summary with no coverage bar and no share cap: a column with repeated terms gets the dictionary the budget allows. */
+        DICTIONARY_ALL
     }
 
     public static final Setting<ColumnarDocValuesCodec> COLUMNAR_EXPERIMENT_DOC_VALUES_CODEC_SETTING = Setting.enumSetting(
@@ -1357,6 +1360,19 @@ public final class IndexSettings {
         ColumnarStringLayout.class,
         "index.experimental.columnar.string_layout",
         ColumnarStringLayout.ADAPTIVE,
+        Property.IndexScope,
+        Property.Final
+    );
+
+    /**
+     * The share of the values that the retained terms of a string column must name before the survey keeps a dictionary, for experiments
+     * only. The default is the shipped bar, which leaves the policy of every column as it is.
+     */
+    public static final Setting<Double> COLUMNAR_EXPERIMENT_DICTIONARY_MIN_COVERAGE_SETTING = Setting.doubleSetting(
+        "index.experimental.columnar.dictionary_min_coverage",
+        StringColumnOptions.DEFAULT_DICTIONARY.minCoverage(),
+        0.0,
+        1.0,
         Property.IndexScope,
         Property.Final
     );
@@ -1768,6 +1784,7 @@ public final class IndexSettings {
     private final boolean binaryNumericDocValues;
     private final ColumnarDocValuesCodec columnarExperimentDocValuesCodec;
     private final ColumnarStringLayout columnarExperimentStringLayout;
+    private final double columnarExperimentDictionaryMinCoverage;
     private final boolean useEs812PostingsFormat;
     private final boolean disableSequenceNumbers;
     private final boolean indexDisabledByDefault;
@@ -2012,6 +2029,9 @@ public final class IndexSettings {
         columnarExperimentStringLayout = COLUMNAR_EXPERIMENTS_FEATURE_FLAG.isEnabled()
             ? scopedSettings.get(COLUMNAR_EXPERIMENT_STRING_LAYOUT_SETTING)
             : ColumnarStringLayout.ADAPTIVE;
+        columnarExperimentDictionaryMinCoverage = COLUMNAR_EXPERIMENTS_FEATURE_FLAG.isEnabled()
+            ? scopedSettings.get(COLUMNAR_EXPERIMENT_DICTIONARY_MIN_COVERAGE_SETTING)
+            : StringColumnOptions.DEFAULT_DICTIONARY.minCoverage();
         useEs812PostingsFormat = scopedSettings.get(USE_ES_812_POSTINGS_FORMAT);
         intraMergeParallelismEnabled = scopedSettings.get(INTRA_MERGE_PARALLELISM_ENABLED_SETTING);
         useTimeSeriesSyntheticId = scopedSettings.get(SYNTHETIC_ID);
@@ -2935,6 +2955,14 @@ public final class IndexSettings {
      */
     public ColumnarStringLayout columnarExperimentStringLayout() {
         return columnarExperimentStringLayout;
+    }
+
+    /**
+     * @return the share of the values that the retained terms of a string column must name before the survey keeps a dictionary; always
+     *         the shipped bar while the {@code columnar_experiments} feature flag is off
+     */
+    public double columnarExperimentDictionaryMinCoverage() {
+        return columnarExperimentDictionaryMinCoverage;
     }
 
     /**
