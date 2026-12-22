@@ -138,6 +138,20 @@ public class HistogramFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
+    /** Values and counts that are not spelled canonically, such as {@code 2.50}, are stored with their spelling and index as before. */
+    public void testSpelledValuesAndCounts() throws IOException {
+        assertColumnarMatchesXContent(
+            histogramMapping(),
+            escfEligibleSettings(),
+            batch(
+                "spelled values and counts",
+                1L,
+                histogramDoc(1L, "{\"h\":{\"values\":[1.0,2.50],\"counts\":[3,8.00]}}"),
+                histogramDoc(2L, "{\"h\":{\"values\":[0.5,1.5e0,2.5],\"counts\":[1,1,1]}}")
+            )
+        );
+    }
+
     /**
      * {@code counts} written before {@code values}: the mapper keys off the relative key, not leaf order.
      */
@@ -383,11 +397,20 @@ public class HistogramFieldMapperColumnarCompatibilityTests extends AbstractColu
     public void testUnsupportedKeysFallBackAtResolution() throws IOException {
         assertResolutionRefuses(
             histogramMapping(),
-            "of keys [counts, extra, values]",
+            "of paths [[counts], [extra], [values]]",
             "{\"h\":{\"values\":[1.0],\"counts\":[1],\"extra\":3}}"
         );
-        assertResolutionRefuses(histogramMapping(), "of keys [values]", "{\"h\":{\"values\":[1.0]}}");
-        assertResolutionRefuses(histogramMapping(), "of keys [counts]", "{\"h\":{\"counts\":[1]}}");
+        assertResolutionRefuses(histogramMapping(), "of paths [[values]]", "{\"h\":{\"values\":[1.0]}}");
+        assertResolutionRefuses(histogramMapping(), "of paths [[counts]]", "{\"h\":{\"counts\":[1]}}");
+    }
+
+    /**
+     * The row path takes {@code values} and {@code counts} only as field names of the histogram's object, whether a
+     * sub-object or a dotted field name below it, so the batch path refuses both shapes.
+     */
+    public void testNestedAndDottedKeysFallBackAtResolution() throws IOException {
+        assertResolutionRefuses(histogramMapping(), "of paths [[counts], [values, x]]", "{\"h\":{\"values\":{\"x\":1.0},\"counts\":[1]}}");
+        assertResolutionRefuses(histogramMapping(), "of paths [[counts], [values.x]]", "{\"h\":{\"values.x\":1.0,\"counts\":[1]}}");
     }
 
     /**
@@ -397,7 +420,7 @@ public class HistogramFieldMapperColumnarCompatibilityTests extends AbstractColu
     public void testDuplicateRelativeKeyFallsBack() throws IOException {
         assertResolutionRefuses(
             histogramMapping(),
-            "leaf [h.values] is not directly in an object at the group mapper's path [h]",
+            "leaf [h.values] is not in an object at the group mapper's path [h]",
             "{\"h\":{\"values\":[1.0],\"counts\":[1]},\"h.values\":[2.0]}"
         );
     }
@@ -437,7 +460,7 @@ public class HistogramFieldMapperColumnarCompatibilityTests extends AbstractColu
         for (boolean coerce : List.of(true, false)) {
             assertResolutionRefuses(
                 histogramMapping(b -> b.field("coerce", coerce)),
-                "does not support columnar parse of keys",
+                "does not support columnar parse of paths",
                 "{\"h\":{\"scale\":0,\"sum\":3.0,\"positive\":{\"counts\":[1,2]}}}"
             );
         }

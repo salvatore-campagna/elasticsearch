@@ -15,6 +15,7 @@ import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.NullVector;
 import org.apache.arrow.vector.TimeStampMilliVector;
 import org.apache.arrow.vector.TimeStampNanoVector;
 import org.apache.arrow.vector.TimeStampVector;
@@ -30,6 +31,7 @@ import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.complex.impl.UnionListWriter;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.util.VectorSchemaRootAppender;
@@ -40,7 +42,9 @@ import org.elasticsearch.common.TriFunction;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
@@ -51,6 +55,7 @@ import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.AggregateMetricDoubleLiteral;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -58,6 +63,7 @@ import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlockBuilder.DoubleRange;
+import org.elasticsearch.compute.data.ExponentialHistogramArrayBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramBlock;
 import org.elasticsearch.compute.data.ExponentialHistogramScratch;
 import org.elasticsearch.compute.data.FloatBlock;
@@ -67,6 +73,7 @@ import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.LongRangeBlockBuilder.LongRange;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.TDigestArrayBlock;
 import org.elasticsearch.compute.data.TDigestBlock;
 import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.core.Releasable;
@@ -87,6 +94,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -99,6 +107,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Iterator;
@@ -131,6 +140,7 @@ public class ArrowResponseTests extends ESTestCase {
     @AfterClass
     public static void afterClass() throws Exception {
         ALLOCATOR.close();
+        ArrowDocsSupport.renderDocs();
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -247,6 +257,24 @@ public class ArrowResponseTests extends ESTestCase {
         }
     );
 
+    /**
+     * Expected Arrow value of an IP: IPv4-mapped IPv6 addresses are shortened to their 4 bytes.
+     * See https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2
+     */
+    private static BytesRef shortenIpV4Addresses(BytesRef value) {
+        if (value.length == 16) {
+            boolean isIpV4 = true;
+            for (int i = 0; i < 10; i++) {
+                isIpV4 &= value.bytes[value.offset + i] == 0;
+            }
+            isIpV4 &= value.bytes[value.offset + 10] == (byte) 0xFF && value.bytes[value.offset + 11] == (byte) 0xFF;
+            if (isIpV4) {
+                return new BytesRef(value.bytes, value.offset + 12, 4);
+            }
+        }
+        return value;
+    }
+
     static final ValueType IP_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarBinaryVector>(
         "ip",
         factory -> factory.newBytesRefBlockBuilder(0),
@@ -255,7 +283,7 @@ public class ArrowResponseTests extends ESTestCase {
             assertEquals(16, addr.length); // Make sure all is ipv6-mapped
             block.appendBytesRef(new BytesRef(addr));
         },
-        (b, i, s) -> ValueConversions.shortenIpV4Addresses(b.getBytesRef(i, s), new BytesRef()),
+        (b, i, s) -> shortenIpV4Addresses(b.getBytesRef(i, s)),
         (v, i) -> new BytesRef(v.get(i))
     );
 
@@ -946,6 +974,353 @@ public class ArrowResponseTests extends ESTestCase {
         }
     }
 
+    public void testTDigestSubBlockAndValueIndexes() throws IOException {
+        TDigestBlock mixed;
+        try (TDigestBlock.Builder builder = blockFactory.newTDigestBlockBuilder(3)) {
+            TDigestHolder holder = new TDigestHolder();
+            holder.reset(EncodedTDigest.encodeCentroids(List.of(1.5, 4.5), List.of(2L, 3L)), 1.0, 5.0, 16.5, 5);
+            builder.appendTDigest(holder);
+            holder.reset(new BytesRef(), Double.NaN, Double.NaN, Double.NaN, 0);
+            builder.appendTDigest(holder);
+            builder.appendNull();
+            mixed = builder.build();
+        }
+        // Single-valued TDigestArrayBlock with firstValueIndexes set (mayHaveMultivaluedFields() == true, doesHaveMultivaluedFields() ==
+        // false)
+        TDigestBlock withValueIndexes;
+        try (
+            BytesRefBlock.Builder digests = blockFactory.newBytesRefBlockBuilder(2);
+            DoubleBlock.Builder minima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder maxima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder sums = blockFactory.newDoubleBlockBuilder(2);
+            LongBlock.Builder counts = blockFactory.newLongBlockBuilder(2)
+        ) {
+            digests.appendBytesRef(EncodedTDigest.encodeCentroids(List.of(2.0), List.of(4L)));
+            minima.appendDouble(2.0);
+            maxima.appendDouble(2.0);
+            sums.appendDouble(8.0);
+            counts.appendLong(4L);
+
+            digests.appendNull();
+            minima.appendNull();
+            maxima.appendNull();
+            sums.appendNull();
+            counts.appendNull();
+
+            int[] firstValueIndexes = new int[] { 0, 1, 2 };
+            blockFactory.preAdjustBreakerForInt(firstValueIndexes.length);
+            withValueIndexes = new TDigestArrayBlock(
+                digests.build(),
+                minima.build(),
+                maxima.build(),
+                sums.build(),
+                counts.build(),
+                2,
+                firstValueIndexes
+            );
+        }
+        assertTrue(withValueIndexes.mayHaveMultivaluedFields());
+        assertFalse(withValueIndexes.doesHaveMultivaluedFields());
+
+        Block allNull = blockFactory.newConstantNullBlock(2);
+        TestColumn column = TestColumn.create("digest", DataType.TDIGEST, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(column),
+                List.of(
+                    new TestPage(List.of(TestBlock.create(column, mixed))),
+                    new TestPage(List.of(TestBlock.create(column, withValueIndexes))),
+                    new TestPage(List.of(TestBlock.create(column, allNull)))
+                )
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            StructVector vector = (StructVector) root.getVector("digest");
+            assertEquals(7, vector.getValueCount());
+            assertFalse(vector.isNull(0));
+            assertEquals(1.0, ((Float8Vector) vector.getChild("min")).get(0), 0.0);
+            assertEquals(5.0, ((Float8Vector) vector.getChild("max")).get(0), 0.0);
+            assertEquals(16.5, ((Float8Vector) vector.getChild("sum")).get(0), 0.0);
+            assertEquals(List.of(1.5, 4.5), ((ListVector) vector.getChild("centroids")).getObject(0));
+            assertEquals(List.of(2L, 3L), ((ListVector) vector.getChild("counts")).getObject(0));
+            // Empty digest: valid struct, null min/max/sum, empty lists
+            assertFalse(vector.isNull(1));
+            assertTrue(((Float8Vector) vector.getChild("min")).isNull(1));
+            assertTrue(((Float8Vector) vector.getChild("max")).isNull(1));
+            assertTrue(((Float8Vector) vector.getChild("sum")).isNull(1));
+            assertEquals(List.of(), ((ListVector) vector.getChild("centroids")).getObject(1));
+            assertEquals(List.of(), ((ListVector) vector.getChild("counts")).getObject(1));
+            // Null digest
+            assertTrue(vector.isNull(2));
+            // Single-valued with firstValueIndexes
+            assertFalse(vector.isNull(3));
+            assertEquals(2.0, ((Float8Vector) vector.getChild("min")).get(3), 0.0);
+            assertEquals(8.0, ((Float8Vector) vector.getChild("sum")).get(3), 0.0);
+            assertTrue(vector.isNull(4));
+            // ConstantNullBlock page
+            assertTrue(vector.isNull(5));
+            assertTrue(vector.isNull(6));
+        }
+    }
+
+    public void testExponentialHistogramSingleValuedSubBlocks() throws IOException {
+        ExponentialHistogramBlock mixed;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(3)) {
+            // Row 0: non-empty histogram
+            try (
+                var nonEmpty = ExponentialHistogram.builder(0, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(0.0, 1))
+                    .setPositiveBucket(0, 2)
+                    .build()
+            ) {
+                builder.append(nonEmpty);
+            }
+            // Row 1: empty histogram (valid struct, null sum/min/max)
+            builder.append(ExponentialHistogram.empty());
+            // Row 2: null position
+            builder.appendNull();
+            mixed = builder.build();
+        }
+        assertFalse(mixed.mayHaveMultivaluedFields());
+
+        // Single-valued ExponentialHistogramArrayBlock with firstValueIndexes set (mayHaveMultivaluedFields() == true,
+        // doesHaveMultivaluedFields() == false).
+        ExponentialHistogramBlock withValueIndexes = withFirstValueIndexes(mixed);
+        assertTrue(withValueIndexes.mayHaveMultivaluedFields());
+        assertFalse(withValueIndexes.doesHaveMultivaluedFields());
+
+        // Non-list mode (asList == false): mixed block + all-null ConstantNullBlock page go through AsFloat64.
+        Block allNull = blockFactory.newConstantNullBlock(2);
+        TestColumn singleColumn = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, false);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(singleColumn),
+                List.of(
+                    new TestPage(List.of(TestBlock.create(singleColumn, mixed))),
+                    new TestPage(List.of(TestBlock.create(singleColumn, allNull)))
+                )
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            StructVector vector = (StructVector) root.getVector("exponential");
+            assertEquals(5, vector.getValueCount());
+            assertEquals(3, vector.getNullCount());
+            assertFalse(vector.isNull(0));
+            assertFalse(vector.isNull(1));
+            assertTrue(vector.isNull(2));
+            assertTrue(vector.isNull(3));
+            assertTrue(vector.isNull(4));
+            // Only row 0 is non-empty; row 1 is empty and rows 2..4 are null -> 4 nulls in sum/min/max
+            for (String childName : List.of("sum", "min", "max")) {
+                Float8Vector child = (Float8Vector) vector.getChild(childName);
+                assertEquals(4, child.getNullCount());
+                assertFalse(child.isNull(0));
+                assertTrue(child.isNull(1));
+                assertTrue(child.isNull(2));
+                assertTrue(child.isNull(3));
+                assertTrue(child.isNull(4));
+            }
+        }
+
+        // Because ExponentialHistogramArrowFormatter inherits BlockArrowFormatter#isMultivalued (mayHaveMultivaluedFields),
+        // ArrowResponse encodes withValueIndexes in list mode. Verify both that end-to-end path and direct asList == false conversion.
+        TestColumn listColumn = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, true);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(listColumn),
+                List.of(new TestPage(List.of(TestBlock.create(listColumn, withValueIndexes))))
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector list = (ListVector) root.getVector("exponential");
+            assertListLayout(list, 0, 1, 2, 2);
+            StructVector struct = (StructVector) list.getDataVector();
+            for (String childName : List.of("sum", "min", "max")) {
+                Float8Vector child = (Float8Vector) struct.getChild(childName);
+                assertEquals(1, child.getNullCount());
+                assertFalse(child.isNull(0));
+                assertTrue(child.isNull(1));
+            }
+
+            try (ArrowResponseState state = new ArrowResponseState()) {
+                var formatter = new ExponentialHistogramArrowFormatter(state, DataType.EXPONENTIAL_HISTOGRAM);
+                List<ArrowFieldNode> nodes = new ArrayList<>();
+                List<ArrowBuf> bufs = new ArrayList<>();
+                List<BlockArrowFormatter.BufWriter> bufWriters = new ArrayList<>();
+                List<Releasable> releasables = new ArrayList<>();
+                try {
+                    formatter.convert(withValueIndexes, false, nodes, bufs, bufWriters, releasables);
+                    assertEquals(bufs.size(), bufWriters.size());
+                    // nodes: [0]=struct, [1]=scale, [2]=sum, [3]=min, [4]=max
+                    assertEquals(3, nodes.get(0).getLength());
+                    assertEquals(1, nodes.get(0).getNullCount());
+                    for (int i = 2; i <= 4; i++) {
+                        assertEquals(3, nodes.get(i).getLength());
+                        assertEquals(2, nodes.get(i).getNullCount());
+                    }
+                    for (int i = 0; i < bufWriters.size(); i++) {
+                        try (RecyclerBytesStreamOutput out = new RecyclerBytesStreamOutput(bigArrays.bytesRefRecycler())) {
+                            assertEquals(bufs.get(i).readableBytes(), bufWriters.get(i).write(out));
+                        }
+                    }
+                } finally {
+                    Releasables.close(releasables);
+                }
+            }
+        }
+    }
+
+    public void testExponentialHistogramSubBlockNullCounts() throws IOException {
+        ExponentialHistogramBlock mvBlock;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(5)) {
+            // Row 0: 1 non-empty + 1 empty histogram
+            builder.beginPositionEntry();
+            try (
+                var nonEmpty = ExponentialHistogram.builder(0, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(0.0, 1))
+                    .setPositiveBucket(0, 2)
+                    .build()
+            ) {
+                builder.append(nonEmpty);
+            }
+            builder.append(ExponentialHistogram.empty());
+            builder.endPositionEntry();
+            // Row 1: null position
+            builder.appendNull();
+            // Row 2: 1 empty histogram
+            builder.append(ExponentialHistogram.empty());
+            // Row 3: another null position (pins down subBlock.nullValuesCount() - parentBlock.nullValuesCount())
+            builder.appendNull();
+            // Row 4: 1 non-empty histogram
+            try (
+                var nonEmpty = ExponentialHistogram.builder(0, ExponentialHistogramCircuitBreaker.noop())
+                    .zeroBucket(ZeroBucket.create(0.0, 2))
+                    .setPositiveBucket(1, 3)
+                    .build()
+            ) {
+                builder.append(nonEmpty);
+            }
+            mvBlock = builder.build();
+        }
+        assertEquals(2, mvBlock.nullValuesCount());
+        assertEquals(4, mvBlock.getSumBlock().nullValuesCount());
+
+        Block allNull = blockFactory.newConstantNullBlock(2);
+        TestColumn column = TestColumn.create("exponential", DataType.EXPONENTIAL_HISTOGRAM, true);
+        try (
+            TestCase testCase = new TestCase(
+                List.of(column),
+                List.of(new TestPage(List.of(TestBlock.create(column, mvBlock))), new TestPage(List.of(TestBlock.create(column, allNull))))
+            );
+            VectorSchemaRoot root = toArrowVectors(testCase)
+        ) {
+            compareEsqlAndArrow(testCase, root);
+            ListVector list = (ListVector) root.getVector("exponential");
+            assertEquals(7, list.getValueCount());
+            assertEquals(4, list.getNullCount());
+            StructVector struct = (StructVector) list.getDataVector();
+            assertEquals(4, struct.getValueCount());
+            // Out of 4 histogram items, 2 are empty -> sum/min/max each have nullCount == 2 (4 sub-block nulls - 2 null parents)
+            for (String childName : List.of("sum", "min", "max")) {
+                Float8Vector child = (Float8Vector) struct.getChild(childName);
+                assertEquals(2, child.getNullCount());
+                assertFalse(child.isNull(0));
+                assertTrue(child.isNull(1));
+                assertTrue(child.isNull(2));
+                assertFalse(child.isNull(3));
+            }
+        }
+    }
+
+    public void testHistogramSubBlockPositionCountMismatchThrows() throws IOException {
+        TDigestBlock mvDigest;
+        try (
+            BytesRefBlock.Builder digests = blockFactory.newBytesRefBlockBuilder(2);
+            DoubleBlock.Builder minima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder maxima = blockFactory.newDoubleBlockBuilder(2);
+            DoubleBlock.Builder sums = blockFactory.newDoubleBlockBuilder(2);
+            LongBlock.Builder counts = blockFactory.newLongBlockBuilder(2)
+        ) {
+            for (int i = 0; i < 2; i++) {
+                digests.appendBytesRef(EncodedTDigest.encodeCentroids(List.of(1.0), List.of(1L)));
+                minima.appendDouble(1.0);
+                maxima.appendDouble(1.0);
+                sums.appendDouble(1.0);
+                counts.appendLong(1L);
+            }
+            int[] firstValueIndexes = new int[] { 0, 2 };
+            blockFactory.preAdjustBreakerForInt(firstValueIndexes.length);
+            mvDigest = new TDigestArrayBlock(
+                digests.build(),
+                minima.build(),
+                maxima.build(),
+                sums.build(),
+                counts.build(),
+                1,
+                firstValueIndexes
+            );
+        }
+
+        ExponentialHistogramBlock mvHisto;
+        try (ExponentialHistogramBlock.Builder builder = blockFactory.newExponentialHistogramBlockBuilder(1)) {
+            builder.beginPositionEntry();
+            builder.append(ExponentialHistogram.empty());
+            builder.append(ExponentialHistogram.empty());
+            builder.endPositionEntry();
+            mvHisto = builder.build();
+        }
+
+        try (mvDigest; mvHisto; ArrowResponseState state = new ArrowResponseState()) {
+            List<Releasable> releasables = new ArrayList<>();
+            try {
+                var tdigestFormatter = new TDigestArrowFormatter(state, DataType.TDIGEST);
+                IllegalStateException e = expectThrows(
+                    IllegalStateException.class,
+                    () -> tdigestFormatter.convert(mvDigest, false, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), releasables)
+                );
+                assertEquals("Expected tdigest sub-block with [1] positions, got [2]", e.getMessage());
+            } finally {
+                Releasables.close(releasables);
+            }
+
+            releasables.clear();
+            try {
+                var expFormatter = new ExponentialHistogramArrowFormatter(state, DataType.EXPONENTIAL_HISTOGRAM);
+                IllegalStateException e = expectThrows(
+                    IllegalStateException.class,
+                    () -> expFormatter.convert(mvHisto, false, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), releasables)
+                );
+                assertEquals("Expected exponential histogram sub-block with [1] positions, got [2]", e.getMessage());
+            } finally {
+                Releasables.close(releasables);
+            }
+        }
+    }
+
+    private ExponentialHistogramBlock withFirstValueIndexes(ExponentialHistogramBlock singleValued) throws IOException {
+        assertFalse(singleValued.mayHaveMultivaluedFields());
+        BytesStreamOutput raw = new BytesStreamOutput();
+        singleValued.writeTo(raw);
+        BytesStreamOutput patched = new BytesStreamOutput();
+        try (StreamInput in = raw.bytes().streamInput()) {
+            int positions = in.readVInt();
+            assertFalse(in.readBoolean());
+            patched.writeVInt(positions);
+            patched.writeBoolean(true);
+            patched.writeVInt(0);
+            for (int i = 0; i < positions; i++) {
+                patched.writeVInt(1);
+            }
+            patched.writeBytes(in.readAllBytes());
+        }
+        try (BlockStreamInput in = new BlockStreamInput(patched.bytes().streamInput(), blockFactory)) {
+            return ExponentialHistogramArrayBlock.readFrom(in);
+        }
+    }
+
     public void testTsidBinaryOutput() throws IOException {
         BytesRef tsid = (BytesRef) EsqlTestUtils.randomLiteral(DataType.TSID_DATA_TYPE).value();
         int padding = randomIntBetween(1, 8);
@@ -1605,10 +1980,16 @@ public class ArrowResponseTests extends ESTestCase {
 
     public void testTransformedValuesAreConvertedOnce() throws IOException {
         AtomicInteger conversionCount = new AtomicInteger();
-        var formatter = new BlockArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
-            conversionCount.incrementAndGet();
-            return value;
-        });
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(
+            new ArrowResponseState(),
+            DataType.KEYWORD,
+            Types.MinorType.VARCHAR,
+            (value, scratch) -> {
+                conversionCount.incrementAndGet();
+                return value;
+            }
+        );
+        var nodes = new ArrayList<ArrowFieldNode>();
         var bufs = new ArrayList<ArrowBuf>();
         var bufWriters = new ArrayList<BlockArrowFormatter.BufWriter>();
         var releasables = new ArrayList<Releasable>();
@@ -1617,13 +1998,379 @@ public class ArrowResponseTests extends ESTestCase {
             BytesRefBlock block = builder.appendBytesRef(new BytesRef("one")).appendNull().appendBytesRef(new BytesRef("two")).build();
             RecyclerBytesStreamOutput out = new RecyclerBytesStreamOutput(bigArrays.bytesRefRecycler())
         ) {
-            formatter.convert(block, false, bufs, bufWriters, releasables);
+            formatter.convert(block, false, nodes, bufs, bufWriters, releasables);
             assertEquals(2, conversionCount.get());
+            assertEquals(1, nodes.size());
+            assertEquals(3, nodes.getFirst().getLength());
+            assertEquals(1, nodes.getFirst().getNullCount());
 
             for (BlockArrowFormatter.BufWriter writer : bufWriters) {
                 writer.write(out);
             }
             assertEquals(2, conversionCount.get());
+        } finally {
+            Releasables.close(releasables);
+        }
+    }
+
+    public void testTransformedBytesRefAllNullShortCircuit() throws IOException {
+        AtomicInteger conversionCount = new AtomicInteger();
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(
+            new ArrowResponseState(),
+            DataType.KEYWORD,
+            Types.MinorType.VARCHAR,
+            (value, scratch) -> {
+                conversionCount.incrementAndGet();
+                return value;
+            }
+        );
+        for (boolean asList : new boolean[] { false, true }) {
+            var nodes = new ArrayList<ArrowFieldNode>();
+            var bufs = new ArrayList<ArrowBuf>();
+            var bufWriters = new ArrayList<BlockArrowFormatter.BufWriter>();
+            var releasables = new ArrayList<Releasable>();
+            try (
+                Block nullBlock = blockFactory.newConstantNullBlock(4);
+                RecyclerBytesStreamOutput out = new RecyclerBytesStreamOutput(bigArrays.bytesRefRecycler())
+            ) {
+                formatter.convert(nullBlock, asList, nodes, bufs, bufWriters, releasables);
+                assertEquals(0, conversionCount.get());
+                assertTrue("All-null block should not allocate a transformed block", releasables.isEmpty());
+                if (asList) {
+                    assertEquals(2, nodes.size());
+                    assertEquals(4, nodes.get(0).getLength());
+                    assertEquals(4, nodes.get(0).getNullCount());
+                    assertEquals(0, nodes.get(1).getLength());
+                    assertEquals(0, nodes.get(1).getNullCount());
+                } else {
+                    assertEquals(1, nodes.size());
+                    assertEquals(4, nodes.getFirst().getLength());
+                    assertEquals(4, nodes.getFirst().getNullCount());
+                }
+                for (int i = 0; i < bufWriters.size(); i++) {
+                    assertEquals(bufs.get(i).writerIndex(), bufWriters.get(i).write(out));
+                }
+            } finally {
+                Releasables.close(releasables);
+            }
+        }
+    }
+
+    public void testAsJsonSingleValuedEmptyBytesRefBecomesNull() throws IOException {
+        for (DataType type : List.of(DataType.SOURCE, DataType.FLATTENED)) {
+            BytesRefBlock mixedBlock;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(5)) {
+                mixedBlock = builder.appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"a\":1}"))
+                    .appendNull()
+                    .appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"b\":2}"))
+                    .build();
+            }
+            BytesRefBlock allEmptyBlock;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(2)) {
+                allEmptyBlock = builder.appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).build();
+            }
+
+            ArrowResponse response = new ArrowResponse(
+                List.of(new ArrowResponse.Column(type, "json")),
+                List.of(new Page(mixedBlock), new Page(allEmptyBlock))
+            );
+            try (
+                mixedBlock;
+                allEmptyBlock;
+                ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+                ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+                VectorSchemaRoot root = reader.getVectorSchemaRoot()
+            ) {
+                BlockArrowFormatter formatter = ArrowResponse.newFormatter(type);
+                assertFieldNodes(formatter, mixedBlock, false, new ArrowFieldNode(5, 3));
+                assertFieldNodes(formatter, allEmptyBlock, false, new ArrowFieldNode(2, 2));
+
+                assertTrue(reader.loadNextBatch());
+                VarCharVector vector = (VarCharVector) root.getVector("json");
+                assertEquals(5, vector.getValueCount());
+                assertEquals(3, vector.getNullCount());
+                assertTrue(vector.isNull(0));
+                assertFalse(vector.isNull(1));
+                assertEquals("{\"a\":1}", new String(vector.get(1), StandardCharsets.UTF_8));
+                assertTrue(vector.isNull(2));
+                assertTrue(vector.isNull(3));
+                assertFalse(vector.isNull(4));
+                assertEquals("{\"b\":2}", new String(vector.get(4), StandardCharsets.UTF_8));
+
+                assertTrue(reader.loadNextBatch());
+                assertEquals(2, vector.getValueCount());
+                assertEquals(2, vector.getNullCount());
+                assertTrue(vector.isNull(0));
+                assertTrue(vector.isNull(1));
+
+                assertFalse(reader.loadNextBatch());
+            }
+        }
+    }
+
+    public void testAsJsonMultivaluedEmptyBytesRefHandledCleanly() throws IOException {
+        for (DataType type : List.of(DataType.SOURCE, DataType.FLATTENED)) {
+            BytesRefBlock mixedBlock;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(6)) {
+                // Row 0: multivalued with leading/trailing empties -> shrinks to 1 element
+                builder.beginPositionEntry()
+                    .appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"a\":1}"))
+                    .appendBytesRef(new BytesRef())
+                    .endPositionEntry();
+                // Row 1: multivalued with all empties -> becomes null position
+                builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+                // Row 2: explicit null
+                builder.appendNull();
+                // Row 3: multivalued with middle empty -> shrinks to 2 elements
+                builder.beginPositionEntry()
+                    .appendBytesRef(new BytesRef("{\"b\":2}"))
+                    .appendBytesRef(new BytesRef())
+                    .appendBytesRef(new BytesRef("{\"c\":3}"))
+                    .endPositionEntry();
+                // Row 4: single empty value -> becomes null position
+                builder.appendBytesRef(new BytesRef());
+                // Row 5: single valid value -> 1 element list
+                builder.appendBytesRef(new BytesRef("{\"d\":4}"));
+                mixedBlock = builder.build();
+            }
+            BytesRefBlock allEmptyMultivalued;
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(2)) {
+                builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+                builder.appendBytesRef(new BytesRef());
+                allEmptyMultivalued = builder.build();
+            }
+
+            ArrowResponse response = new ArrowResponse(
+                List.of(new ArrowResponse.Column(type, "json")),
+                List.of(new Page(mixedBlock), new Page(allEmptyMultivalued))
+            );
+            try (
+                mixedBlock;
+                allEmptyMultivalued;
+                ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+                ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+                VectorSchemaRoot root = reader.getVectorSchemaRoot()
+            ) {
+                BlockArrowFormatter formatter = ArrowResponse.newFormatter(type);
+                assertFieldNodes(formatter, mixedBlock, true, new ArrowFieldNode(6, 3), new ArrowFieldNode(4, 0));
+                assertFieldNodes(formatter, allEmptyMultivalued, true, new ArrowFieldNode(2, 2), new ArrowFieldNode(0, 0));
+
+                assertTrue(reader.loadNextBatch());
+                ListVector listVector = (ListVector) root.getVector("json");
+                assertEquals(6, listVector.getValueCount());
+                assertEquals(3, listVector.getNullCount());
+                assertListLayout(listVector, 0, 1, 1, 1, 3, 3, 4);
+                assertFalse(listVector.isNull(0));
+                assertTrue(listVector.isNull(1));
+                assertTrue(listVector.isNull(2));
+                assertFalse(listVector.isNull(3));
+                assertTrue(listVector.isNull(4));
+                assertFalse(listVector.isNull(5));
+
+                VarCharVector dataVector = (VarCharVector) listVector.getDataVector();
+                assertEquals(4, dataVector.getValueCount());
+                assertEquals(0, dataVector.getNullCount());
+                assertEquals("{\"a\":1}", new String(dataVector.get(0), StandardCharsets.UTF_8));
+                assertEquals("{\"b\":2}", new String(dataVector.get(1), StandardCharsets.UTF_8));
+                assertEquals("{\"c\":3}", new String(dataVector.get(2), StandardCharsets.UTF_8));
+                assertEquals("{\"d\":4}", new String(dataVector.get(3), StandardCharsets.UTF_8));
+
+                assertTrue(reader.loadNextBatch());
+                assertEquals(2, listVector.getValueCount());
+                assertEquals(2, listVector.getNullCount());
+                assertListLayout(listVector, 0, 0, 0);
+                assertTrue(listVector.isNull(0));
+                assertTrue(listVector.isNull(1));
+
+                assertFalse(reader.loadNextBatch());
+            }
+        }
+    }
+
+    public void testTransformedBytesRefSkipsConverterOnEmptyValues() {
+        AtomicInteger conversionCount = new AtomicInteger();
+        var formatter = new BytesRefArrowFormatter.TransformedBytesRef(
+            new ArrowResponseState(),
+            DataType.KEYWORD,
+            Types.MinorType.VARCHAR,
+            (value, scratch) -> {
+                assertTrue("Converter should not be called for zero-length values", value.length > 0);
+                conversionCount.incrementAndGet();
+                return value;
+            }
+        );
+
+        BytesRefBlock singleValued;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            singleValued = builder.appendBytesRef(new BytesRef())
+                .appendBytesRef(new BytesRef("a"))
+                .appendNull()
+                .appendBytesRef(new BytesRef())
+                .build();
+        }
+        BytesRefBlock multivalued;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry()
+                .appendBytesRef(new BytesRef())
+                .appendBytesRef(new BytesRef("a"))
+                .appendBytesRef(new BytesRef())
+                .endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            multivalued = builder.build();
+        }
+
+        try (singleValued; multivalued) {
+            assertFieldNodes(formatter, singleValued, false, new ArrowFieldNode(4, 1));
+            assertEquals(1, conversionCount.get());
+
+            assertFieldNodes(formatter, multivalued, true, new ArrowFieldNode(4, 1), new ArrowFieldNode(6, 0));
+            assertEquals(2, conversionCount.get());
+        }
+    }
+
+    public void testIpAndVersionEmptyBytesRefPassedThroughUnconverted() throws IOException {
+        BytesRef ipv4 = StringUtils.parseIP("192.0.2.1");
+        byte[] expectedIpv4 = new byte[] { (byte) 192, 0, 2, 1 };
+        BytesRef version = new Version("1.2.3").toBytesRef();
+
+        // Single-valued
+        BytesRefBlock singleIp;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            singleIp = builder.appendBytesRef(new BytesRef()).appendBytesRef(ipv4).appendNull().build();
+        }
+        BytesRefBlock singleVersion;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            singleVersion = builder.appendBytesRef(new BytesRef()).appendBytesRef(version).appendNull().build();
+        }
+        ArrowResponse singleResponse = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.IP, "ip"), new ArrowResponse.Column(DataType.VERSION, "version")),
+            List.of(new Page(singleIp, singleVersion))
+        );
+        try (
+            singleIp;
+            singleVersion;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(singleResponse);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.IP), singleIp, false, new ArrowFieldNode(3, 1));
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.VERSION), singleVersion, false, new ArrowFieldNode(3, 1));
+
+            assertTrue(reader.loadNextBatch());
+            VarBinaryVector ipVector = (VarBinaryVector) root.getVector("ip");
+            assertEquals(3, ipVector.getValueCount());
+            assertEquals(1, ipVector.getNullCount());
+            assertFalse(ipVector.isNull(0));
+            assertArrayEquals(new byte[0], ipVector.get(0));
+            assertFalse(ipVector.isNull(1));
+            assertArrayEquals(expectedIpv4, ipVector.get(1));
+            assertTrue(ipVector.isNull(2));
+
+            VarCharVector versionVector = (VarCharVector) root.getVector("version");
+            assertEquals(3, versionVector.getValueCount());
+            assertEquals(1, versionVector.getNullCount());
+            assertFalse(versionVector.isNull(0));
+            assertEquals("", new String(versionVector.get(0), StandardCharsets.UTF_8));
+            assertFalse(versionVector.isNull(1));
+            assertEquals("1.2.3", new String(versionVector.get(1), StandardCharsets.UTF_8));
+            assertTrue(versionVector.isNull(2));
+
+            assertFalse(reader.loadNextBatch());
+        }
+
+        // Multivalued
+        BytesRefBlock mvIp;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(ipv4).endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            mvIp = builder.build();
+        }
+        BytesRefBlock mvVersion;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(version).endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            mvVersion = builder.build();
+        }
+        ArrowResponse mvResponse = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.IP, "ip"), new ArrowResponse.Column(DataType.VERSION, "version")),
+            List.of(new Page(mvIp, mvVersion))
+        );
+        try (
+            mvIp;
+            mvVersion;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(mvResponse);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(ArrowResponse.newFormatter(DataType.IP), mvIp, true, new ArrowFieldNode(4, 1), new ArrowFieldNode(5, 0));
+            assertFieldNodes(
+                ArrowResponse.newFormatter(DataType.VERSION),
+                mvVersion,
+                true,
+                new ArrowFieldNode(4, 1),
+                new ArrowFieldNode(5, 0)
+            );
+
+            assertTrue(reader.loadNextBatch());
+            ListVector ipList = (ListVector) root.getVector("ip");
+            assertEquals(4, ipList.getValueCount());
+            assertEquals(1, ipList.getNullCount());
+            assertListLayout(ipList, 0, 2, 4, 4, 5);
+            assertFalse(ipList.isNull(0));
+            assertFalse(ipList.isNull(1));
+            assertTrue(ipList.isNull(2));
+            assertFalse(ipList.isNull(3));
+
+            VarBinaryVector ipData = (VarBinaryVector) ipList.getDataVector();
+            assertEquals(5, ipData.getValueCount());
+            assertEquals(0, ipData.getNullCount());
+            assertArrayEquals(new byte[0], ipData.get(0));
+            assertArrayEquals(expectedIpv4, ipData.get(1));
+            assertArrayEquals(new byte[0], ipData.get(2));
+            assertArrayEquals(new byte[0], ipData.get(3));
+            assertArrayEquals(new byte[0], ipData.get(4));
+
+            ListVector versionList = (ListVector) root.getVector("version");
+            assertEquals(4, versionList.getValueCount());
+            assertEquals(1, versionList.getNullCount());
+            assertListLayout(versionList, 0, 2, 4, 4, 5);
+            assertFalse(versionList.isNull(0));
+            assertFalse(versionList.isNull(1));
+            assertTrue(versionList.isNull(2));
+            assertFalse(versionList.isNull(3));
+
+            VarCharVector versionData = (VarCharVector) versionList.getDataVector();
+            assertEquals(5, versionData.getValueCount());
+            assertEquals(0, versionData.getNullCount());
+            assertEquals("", new String(versionData.get(0), StandardCharsets.UTF_8));
+            assertEquals("1.2.3", new String(versionData.get(1), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(2), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(3), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(4), StandardCharsets.UTF_8));
+
+            assertFalse(reader.loadNextBatch());
+        }
+    }
+
+    private static void assertFieldNodes(BlockArrowFormatter formatter, Block block, boolean asList, ArrowFieldNode... expected) {
+        var nodes = new ArrayList<ArrowFieldNode>();
+        var releasables = new ArrayList<Releasable>();
+        try {
+            formatter.convert(block, asList, nodes, new ArrayList<>(), new ArrayList<>(), releasables);
+            assertEquals(expected.length, nodes.size());
+            for (int i = 0; i < expected.length; i++) {
+                assertEquals("node[" + i + "].length", expected[i].getLength(), nodes.get(i).getLength());
+                assertEquals("node[" + i + "].nullCount", expected[i].getNullCount(), nodes.get(i).getNullCount());
+            }
         } finally {
             Releasables.close(releasables);
         }
@@ -1642,11 +2389,15 @@ public class ArrowResponseTests extends ESTestCase {
         assertThat(ordinalBlock, instanceOf(OrdinalBytesRefBlock.class));
         assertEquals(0, ((OrdinalBytesRefBlock) ordinalBlock).getOrdinalsBlock().getInt(1));
 
+        var nodes = new ArrayList<ArrowFieldNode>();
         var bufs = new ArrayList<ArrowBuf>();
         var releasables = new ArrayList<Releasable>();
         try {
-            ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION).convert(ordinalBlock, false, bufs, new ArrayList<>(), releasables);
+            ArrowResponse.newFormatter(DataType.VERSION).convert(ordinalBlock, false, nodes, bufs, new ArrayList<>(), releasables);
             assertEquals(version.length(), bufs.getLast().writerIndex());
+            assertEquals(1, nodes.size());
+            assertEquals(2, nodes.getFirst().getLength());
+            assertEquals(1, nodes.getFirst().getNullCount());
         } finally {
             Releasables.close(releasables);
         }
@@ -1702,6 +2453,49 @@ public class ArrowResponseTests extends ESTestCase {
         try (testCase; VectorSchemaRoot root = toArrowVectors(testCase)) {
             compareEsqlAndArrow(testCase, root);
             assertListLayout((ListVector) root.getVector("some-field"), 0, 2, 2, 3);
+        }
+    }
+
+    public void testAsNullIgnoresListWrapping() throws IOException {
+        for (DataType type : List.of(DataType.NULL, DataType.UNSUPPORTED)) {
+            BlockArrowFormatter formatter = ArrowResponse.newFormatter(type);
+            BitSet nulls = new BitSet(2);
+            nulls.set(0, 2);
+            DoubleBlock block = blockFactory.newDoubleArrayBlock(
+                new double[] { 0.0, 0.0 },
+                2,
+                new int[] { 0, 1, 2 },
+                nulls,
+                randomFrom(Block.MvOrdering.values())
+            );
+            assertTrue(block.mayHaveMultivaluedFields());
+            assertTrue(block.areAllValuesNull());
+            assertFalse(formatter.isMultivalued("null_col", block));
+
+            expectThrows(
+                AssertionError.class,
+                () -> formatter.convert(block, true, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>())
+            );
+
+            try (
+                block;
+                ArrowResponse response = new ArrowResponse(List.of(new ArrowResponse.Column(type, "null_col")), List.of(new Page(block)));
+                ReleasableBytesReference bytes = serializeBlocksDirectly(response);
+                ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+                VectorSchemaRoot root = reader.getVectorSchemaRoot()
+            ) {
+                assertTrue(reader.loadNextBatch());
+                FieldVector vector = root.getVector("null_col");
+                assertThat(vector, instanceOf(NullVector.class));
+                Field schemaField = root.getSchema().findField("null_col");
+                assertEquals(Types.MinorType.NULL.getType(), schemaField.getType());
+                assertEquals(type.outputType(), schemaField.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
+                assertEquals(2, vector.getValueCount());
+                assertEquals(2, vector.getNullCount());
+                assertTrue(vector.isNull(0));
+                assertTrue(vector.isNull(1));
+                assertFalse(reader.loadNextBatch());
+            }
         }
     }
 
