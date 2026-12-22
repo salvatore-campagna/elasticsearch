@@ -27,6 +27,7 @@ import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnReader;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -64,7 +65,8 @@ public final class ColumnarIndexInspector {
         + "escapes,has_summary,summary_values,summary_terms,summary_term_bytes,best_coverage_share,scanned_values,null_slots,runs,"
         + "ascending_steps,descending_steps,distinct,distinct_capped,top1_share,top16_share,singleton_share,mean_bytes,"
         + "exact_best_coverage_share,exact_term_bytes_for_min_coverage,value_multiset_hash,value_sequence_hash,dictionary_hash,"
-        + "dictionary_set_hash,dictionary_term_bytes,policy_cap_bytes,exact_best_coverage_policy_cap\n";
+        + "dictionary_set_hash,dictionary_term_bytes,policy_cap_bytes,exact_best_coverage_policy_cap,"
+        + "field_data_bytes,field_metadata_bytes,field_skipper_bytes,bloom_filter_bytes\n";
 
     private ColumnarIndexInspector() {}
 
@@ -190,8 +192,43 @@ public final class ColumnarIndexInspector {
                 row.add("");
             }
         }
+        addDiskUsage(segment, info, row);
         out.write(String.join(",", row));
         out.write('\n');
+    }
+
+    /** Adds the bytes of the data, the metadata, the skipper and the Bloom filters of a field, blank when the format cannot tell. */
+    private static void addDiskUsage(final SegmentReader segment, final FieldInfo info, final List<String> row) throws IOException {
+        if (segment.getDocValuesReader() instanceof DocValuesDiskUsage diskUsage) {
+            final long[] bytes = new long[3];
+            final boolean known = diskUsage.visitDiskUsage(info, new DocValuesDiskUsage.Visitor() {
+                @Override
+                public void docValuesData(final String component, final long size) {
+                    bytes[0] += size;
+                }
+
+                @Override
+                public void docValuesMetadata(final long size) {
+                    bytes[1] += size;
+                }
+
+                @Override
+                public void docValuesSkipperData(final long size) {
+                    bytes[2] += size;
+                }
+            });
+            if (known) {
+                row.add(Long.toString(bytes[0]));
+                row.add(Long.toString(bytes[1]));
+                row.add(Long.toString(bytes[2]));
+                row.add(Long.toString(diskUsage.bloomFilterBytes(info)));
+                return;
+            }
+        }
+        row.add("");
+        row.add("");
+        row.add("");
+        row.add("");
     }
 
     /** The hash of the exact bytes of a term, wide enough that a collision among the terms of one column is not a concern. */
