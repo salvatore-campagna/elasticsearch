@@ -233,7 +233,7 @@ public record StringColumnOptions(
      * {@link StringColumnWriter}. The default stays on the packed terminal until that choice has measurements on
      * real columns behind it.
      */
-    public static final OrdinalTerminal DEFAULT_ORDINAL_TERMINAL = OrdinalTerminal.FOR;
+    public static final OrdinalTerminal DEFAULT_ORDINAL_TERMINAL = OrdinalTerminal.BYTE_ALIGNED;
 
     public static final StringColumnOptions DEFAULT = new StringColumnOptions(
         DEFAULT_DICTIONARY,
