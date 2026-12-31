@@ -796,7 +796,7 @@ public final class StringColumnWriter {
                 compressOrdinals
                     ? NumericPipeline.compressedOrdinalPipeline(ordinalBlockSize, layout.terminal())
                     : NumericPipeline.runsAndOutliersPipeline(ordinalBlockSize),
-                BlockBytesCodec.forId(compressOrdinals ? BlockBytesCodec.ZSTD_ID : BlockBytesCodec.IDENTITY_ID),
+                BlockBytesCodec.forId(compressOrdinals ? BlockBytesCodec.LZ4_ID : BlockBytesCodec.IDENTITY_ID),
                 skipCodec,
                 outputs
             );
@@ -990,7 +990,7 @@ public final class StringColumnWriter {
             NumericPipeline.compressedOrdinalPipeline(blockSize, terminal),
             blockSize
         );
-        final BlockBytesCodec codec = BlockBytesCodec.forId(BlockBytesCodec.ZSTD_ID);
+        final BlockBytesCodec codec = BlockBytesCodec.forId(BlockBytesCodec.LZ4_ID);
         final long[] block = new long[blockSize];
         final ByteBuffersDataOutput out = new ByteBuffersDataOutput();
         for (int start = 0; start + blockSize <= sample.length; start += blockSize) {

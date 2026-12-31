@@ -28,6 +28,9 @@ public interface BlockBytesCodec {
     /** Zstd codec id: the packed block bytes are compressed before they are stored. */
     byte ZSTD_ID = 1;
 
+    /** LZ4 codec id: the block bytes are compressed before they are stored. */
+    byte LZ4_ID = 2;
+
     /** Frozen identifier persisted in column metadata. Never reuse or repurpose an id. */
     byte id();
 
@@ -63,6 +66,9 @@ public interface BlockBytesCodec {
         if (id == ZSTD_ID) {
             // Holds scratch, so every caller takes its own rather than sharing one.
             return new ZstdBlockBytesCodec();
+        }
+        if (id == LZ4_ID) {
+            return new Lz4BlockBytesCodec(false);
         }
         throw new IllegalArgumentException("Unknown block-bytes codec id: " + id);
     }
